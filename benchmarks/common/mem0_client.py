@@ -257,7 +257,7 @@ class Mem0Client:
         session = await self._get_session()
         payload: dict[str, Any] = {
             "query": query,
-            "user_id": user_id,
+            "filters": {"user_id": user_id},
             "limit": top_k,
         }
         if rerank:
