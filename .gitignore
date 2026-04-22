@@ -12,6 +12,7 @@ evals.db-wal
 evals.db-shm
 
 # Outputs
+.bench/
 results/
 !results/platform/
 !results/platform/**

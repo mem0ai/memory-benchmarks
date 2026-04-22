@@ -1,0 +1,378 @@
+"""Offline replay gate for BEAM source-grounded context packing.
+
+This module evaluates saved result JSON after candidate ordering is produced.
+It is intentionally separate from the online Pith adapter path.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+from typing import Any
+
+from benchmarks.common.pith_client import PithClient
+from benchmarks.beam.source_set_assembly import assemble_beam_source_set_context
+
+SOURCE_SET_REPLAY_FOCUS_CATEGORIES = (
+    "RETRIEVAL_ABSENT_ALL_CANDIDATES",
+    "BASE_RECALL_PARTIAL_ALL_CANDIDATES",
+    "RANKING_RECALL_BELOW_TOP50",
+    "ASSEMBLER_DROPPED_ALL_AVAILABLE_SOURCES",
+    "ASSEMBLER_SELECTED_PARTIAL_SOURCE_SET",
+    "JUDGE_OR_WINDOW_INCOMPLETE",
+)
+SOURCE_SET_REPLAY_CATEGORIES = ("PASS_COMPLETE",) + SOURCE_SET_REPLAY_FOCUS_CATEGORIES
+
+
+def _empty_cutoff(total: int) -> dict[str, Any]:
+    return {
+        "source_hits": 0,
+        "source_total": total,
+        "complete": total > 0 and False,
+        "partial": False,
+    }
+
+
+def evaluate_saved_rank_labels(
+    source_ranks: list[dict[str, Any]],
+    ordered_original_ranks: list[int],
+    answer_window: int,
+) -> dict[str, Any]:
+    """Evaluate saved source-rank labels against a new candidate ordering."""
+    source_total = len(source_ranks)
+    if source_total == 0:
+        return _empty_cutoff(0)
+
+    new_top_original_ranks = set(ordered_original_ranks[:answer_window])
+    hits = sum(
+        1
+        for source in source_ranks
+        if source.get("rank") is not None and int(source["rank"]) in new_top_original_ranks
+    )
+    return {
+        "source_hits": hits,
+        "source_total": source_total,
+        "complete": hits == source_total,
+        "partial": 0 < hits < source_total,
+    }
+
+
+def _is_complete_permutation(values: list[Any], expected_size: int) -> bool:
+    """Return true when debug ranks describe a complete 1-based permutation."""
+    try:
+        ranks = [int(value) for value in values]
+    except (TypeError, ValueError):
+        return False
+    return sorted(ranks) == list(range(1, expected_size + 1))
+
+
+def replay_candidate_surface(
+    evaluation: dict[str, Any],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], str]:
+    """Return the original candidate surface and source ranks for replay.
+
+    Scored live artifacts store `retrieval.search_results` after online context
+    packing. Their `source_diagnostics.source_ranks` are therefore post-pack
+    ranks. Replaying another packer directly on that list double-packs the
+    artifact and inflates acceptance. When the artifact includes the packer debug
+    permutation, reconstruct the pre-pack candidate order and translate source
+    labels back to original ranks before evaluating a new ordering.
+    """
+    retrieval = evaluation.get("retrieval") or {}
+    candidates = list(retrieval.get("search_results") or [])
+    source_ranks = list((evaluation.get("source_diagnostics") or {}).get("source_ranks") or [])
+    debug = ((retrieval.get("query_debug") or {}).get("source_context_pack") or {})
+    stored_order = list(debug.get("ordered_original_ranks") or [])
+    if not candidates or not _is_complete_permutation(stored_order, len(candidates)):
+        return candidates, source_ranks, "stored_order"
+
+    original_candidates: list[dict[str, Any] | None] = [None] * len(candidates)
+    for post_index, original_rank in enumerate(stored_order):
+        original_candidates[int(original_rank) - 1] = candidates[post_index]
+    if any(candidate is None for candidate in original_candidates):
+        return candidates, source_ranks, "stored_order"
+
+    original_source_ranks: list[dict[str, Any]] = []
+    for source in source_ranks:
+        converted = dict(source)
+        rank = source.get("rank")
+        if rank is not None:
+            converted["rank"] = int(stored_order[int(rank) - 1])
+        original_source_ranks.append(converted)
+
+    return (
+        [candidate for candidate in original_candidates if candidate is not None],
+        original_source_ranks,
+        "reconstructed_pre_pack",
+    )
+
+
+def replay_evaluation(
+    evaluation: dict[str, Any],
+    answer_window: int,
+    use_source_set_assembly: bool = False,
+) -> dict[str, Any]:
+    """Replay context packing for one saved BEAM evaluation."""
+    candidates, source_ranks, replay_surface = replay_candidate_surface(evaluation)
+    if use_source_set_assembly:
+        reranked, debug = assemble_beam_source_set_context(
+            candidates,
+            str(evaluation.get("question", "")),
+            str(evaluation.get("question_type", "unknown")),
+            answer_window,
+            len(candidates),
+        )
+    else:
+        reranked, debug = PithClient._beam_pack_answer_window(
+            candidates,
+            str(evaluation.get("question", "")),
+            str(evaluation.get("question_type", "unknown")),
+            answer_window,
+            len(candidates),
+        )
+    del reranked
+
+    before = evaluate_saved_rank_labels(
+        source_ranks,
+        list(range(1, len(candidates) + 1)),
+        answer_window,
+    )
+    after = evaluate_saved_rank_labels(
+        source_ranks,
+        debug.get("ordered_original_ranks", []),
+        answer_window,
+    )
+    return {
+        "question_id": evaluation.get("question_id"),
+        "question_type": evaluation.get("question_type"),
+        "before": before,
+        "after": after,
+        "debug": debug,
+        "replay_surface": replay_surface,
+    }
+
+
+def summarize_replay(replayed: list[dict[str, Any]]) -> dict[str, Any]:
+    """Aggregate before/after source-hit metrics across replayed evaluations."""
+    summary = {
+        "before": {"hits": 0, "total": 0, "complete_questions": 0, "partial_questions": 0},
+        "after": {"hits": 0, "total": 0, "complete_questions": 0, "partial_questions": 0},
+    }
+    for row in replayed:
+        for side in ("before", "after"):
+            metrics = row[side]
+            aggregate = summary[side]
+            aggregate["hits"] += int(metrics.get("source_hits", 0) or 0)
+            aggregate["total"] += int(metrics.get("source_total", 0) or 0)
+            if metrics.get("complete"):
+                aggregate["complete_questions"] += 1
+            if metrics.get("partial"):
+                aggregate["partial_questions"] += 1
+    return summary
+
+
+def _cutoff_hits(
+    evaluation: dict[str, Any],
+    cutoff_name: str,
+) -> tuple[int | None, int | None]:
+    diagnostics = evaluation.get("source_diagnostics") or {}
+    cutoffs = diagnostics.get("cutoffs") or {}
+    cutoff = cutoffs.get(cutoff_name)
+    if not isinstance(cutoff, dict):
+        return None, None
+    source_hits = cutoff.get("source_hits")
+    source_total = cutoff.get("source_total")
+    return (
+        int(source_hits) if source_hits is not None else None,
+        int(source_total) if source_total is not None else None,
+    )
+
+
+def classify_source_set_replay_category(
+    row: dict[str, Any],
+    evaluation: dict[str, Any] | None = None,
+) -> str:
+    """Classify one replay row into the RETRIEVAL-112 source-set failure taxonomy."""
+    evaluation = evaluation or {}
+    after = row.get("after") or {}
+    total = int(after.get("source_total", 0) or 0)
+    after_hits = int(after.get("source_hits", 0) or 0)
+    if after.get("complete"):
+        return "PASS_COMPLETE"
+
+    all_hits, all_total = _cutoff_hits(evaluation, "all")
+    top50_hits, top50_total = _cutoff_hits(evaluation, "top_50")
+    if all_hits is not None:
+        all_source_total = all_total if all_total is not None else total
+        if all_hits == 0:
+            return "RETRIEVAL_ABSENT_ALL_CANDIDATES"
+        if all_hits < all_source_total:
+            return "BASE_RECALL_PARTIAL_ALL_CANDIDATES"
+        if top50_hits is not None and top50_hits < (top50_total or all_source_total):
+            return "RANKING_RECALL_BELOW_TOP50"
+
+    if after_hits == 0 and total > 0:
+        return "ASSEMBLER_DROPPED_ALL_AVAILABLE_SOURCES"
+    if after_hits < total:
+        return "ASSEMBLER_SELECTED_PARTIAL_SOURCE_SET"
+    return "JUDGE_OR_WINDOW_INCOMPLETE"
+
+
+def summarize_replay_category_deltas(
+    replay_result: dict[str, Any],
+    evaluations: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Summarize category-level after-state deltas for source-set replay gates."""
+    eval_by_id = {
+        evaluation.get("question_id"): evaluation
+        for evaluation in (evaluations or [])
+        if evaluation.get("question_id") is not None
+    }
+    categories = {
+        category: {
+            "questions": 0,
+            "after_hits": 0,
+            "source_total": 0,
+            "question_ids": [],
+        }
+        for category in SOURCE_SET_REPLAY_CATEGORIES
+    }
+    for row in replay_result.get("questions", []):
+        category = classify_source_set_replay_category(
+            row,
+            eval_by_id.get(row.get("question_id"), {}),
+        )
+        bucket = categories[category]
+        after = row.get("after") or {}
+        bucket["questions"] += 1
+        bucket["after_hits"] += int(after.get("source_hits", 0) or 0)
+        bucket["source_total"] += int(after.get("source_total", 0) or 0)
+        bucket["question_ids"].append(row.get("question_id"))
+
+    missing_focus_categories = [
+        category
+        for category in SOURCE_SET_REPLAY_FOCUS_CATEGORIES
+        if categories[category]["questions"] == 0
+    ]
+    return {
+        "categories": categories,
+        "missing_focus_categories": missing_focus_categories,
+        "focus_category_delta_complete": not missing_focus_categories,
+    }
+
+
+def replay_file(
+    path: Path,
+    answer_window: int,
+    use_source_set_assembly: bool = False,
+) -> dict[str, Any]:
+    data = json.loads(path.read_text())
+    evaluations = data.get("evaluations") or []
+    replayed = [
+        replay_evaluation(
+            evaluation,
+            answer_window,
+            use_source_set_assembly=use_source_set_assembly,
+        )
+        for evaluation in evaluations
+    ]
+    metadata = data.get("metadata") if isinstance(data.get("metadata"), dict) else {}
+    result = {
+        "input": str(path),
+        "metadata": metadata,
+        "answer_window": answer_window,
+        "strategy": "source_set_assembly" if use_source_set_assembly else "source_context_pack",
+        "evaluations": len(replayed),
+        "summary": summarize_replay(replayed),
+        "fallback_count": sum(
+            1
+            for row in replayed
+            if (row.get("debug") or {}).get("fallback_reason")
+            == "NO_BUNDLE_FORMED_FALLBACK"
+        ),
+        "questions": replayed,
+    }
+    result["source_set_category_delta"] = summarize_replay_category_deltas(
+        result,
+        evaluations,
+    )
+    return result
+
+
+def evaluate_replay_acceptance(
+    replay_result: dict[str, Any],
+    min_after_hits: int | None = None,
+    min_after_complete: int | None = None,
+    require_no_complete_regression: bool = False,
+    require_predict_only: bool = False,
+    fail_on_fallback: bool = False,
+) -> dict[str, Any]:
+    """Evaluate replay acceptance gates for fresh candidate artifacts."""
+    summary = replay_result.get("summary") or {}
+    before = summary.get("before") or {}
+    after = summary.get("after") or {}
+    failures: list[str] = []
+    after_hits = int(after.get("hits", 0) or 0)
+    after_complete = int(after.get("complete_questions", 0) or 0)
+    before_complete = int(before.get("complete_questions", 0) or 0)
+    metadata = replay_result.get("metadata") or {}
+
+    if min_after_hits is not None and after_hits <= min_after_hits:
+        failures.append(f"after_hits={after_hits} <= min_after_hits={min_after_hits}")
+    if min_after_complete is not None and after_complete < min_after_complete:
+        failures.append(
+            f"after_complete={after_complete} < min_after_complete={min_after_complete}"
+        )
+    if require_no_complete_regression and after_complete < before_complete:
+        failures.append(f"complete_regression={before_complete}->{after_complete}")
+    if require_predict_only:
+        if metadata.get("mode") != "predict_only_candidates":
+            failures.append(f"metadata.mode={metadata.get('mode')} != predict_only_candidates")
+        if not metadata.get("benchmark_protocol"):
+            failures.append("metadata.benchmark_protocol missing")
+    fallback_count = int(replay_result.get("fallback_count", 0) or 0)
+    if fail_on_fallback and fallback_count:
+        failures.append(f"source_set_fallback_count={fallback_count} > 0")
+
+    return {
+        "passed": not failures,
+        "failures": failures,
+        "after_hits": after_hits,
+        "after_complete_questions": after_complete,
+        "before_complete_questions": before_complete,
+        "fallback_count": fallback_count,
+    }
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--input", required=True, type=Path)
+    parser.add_argument("--answer-window", default=10, type=int)
+    parser.add_argument("--source-set-assembly", action="store_true")
+    parser.add_argument("--min-after-hits", default=None, type=int)
+    parser.add_argument("--min-after-complete", default=None, type=int)
+    parser.add_argument("--no-complete-regression", action="store_true")
+    parser.add_argument("--require-predict-only", action="store_true")
+    parser.add_argument("--fail-on-fallback", action="store_true")
+    args = parser.parse_args()
+    result = replay_file(
+        args.input,
+        args.answer_window,
+        use_source_set_assembly=args.source_set_assembly,
+    )
+    result["acceptance"] = evaluate_replay_acceptance(
+        result,
+        min_after_hits=args.min_after_hits,
+        min_after_complete=args.min_after_complete,
+        require_no_complete_regression=args.no_complete_regression,
+        require_predict_only=args.require_predict_only,
+        fail_on_fallback=args.fail_on_fallback,
+    )
+    print(json.dumps(result, indent=2, sort_keys=True))
+    if not result["acceptance"]["passed"]:
+        raise SystemExit(1)
+
+
+if __name__ == "__main__":
+    main()

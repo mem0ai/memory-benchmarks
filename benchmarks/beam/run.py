@@ -33,6 +33,8 @@ import ast
 import asyncio
 import json
 import os
+import re
+import sqlite3
 import statistics
 import sys
 import time
@@ -47,6 +49,7 @@ from tqdm import tqdm
 
 from benchmarks.common.llm_client import LLMClient
 from benchmarks.common.mem0_client import Mem0Client, format_search_results
+from benchmarks.common.pith_client import PithClient
 from benchmarks.common.metrics import compute_kendall_tau_b, compute_overall_metrics
 from benchmarks.common.schema import (
     CutoffResult,
@@ -87,6 +90,15 @@ HF_SPLIT_MAP: dict[str, str] = {"100K": "100K", "500K": "500K", "1M": "1M", "10M
 VALID_CHAT_SIZES = ["100K", "500K", "1M", "10M"]
 DEFAULT_DATASET_DIR = "datasets/beam"
 CHUNK_SIZE = 2  # turns per ingestion chunk
+SOURCE_DIAGNOSTIC_CUTOFFS = (10, 20, 50)
+SEMANTIC_TEMPORAL_COVERAGE_MIN = 0.95
+RUN_WALLCLOCK_CLUSTER_MAX = 0.50
+REQUIRED_PITH_BENCHMARK_ENV = (
+    "PITH_BENCHMARK_MODE",
+    "PITH_BENCHMARK_DEDUP_BYPASS",
+    "PITH_MAX_INSIGHTS_PER_CALL",
+    "PITH_DB_PATH",
+)
 
 
 # ===============================================================================
@@ -272,8 +284,8 @@ def batch_to_chunks(turns: list[dict], chunk_size: int = CHUNK_SIZE) -> list[lis
     return chunks
 
 
-def get_time_anchor_epoch(turns: list[dict]) -> int | None:
-    """Extract the earliest time_anchor from a batch and convert to epoch."""
+def get_time_anchor_observation(turns: list[dict]) -> tuple[str | None, int | None]:
+    """Extract the earliest time_anchor as UTC ISO text and epoch seconds."""
     for turn in turns:
         anchor = turn.get("time_anchor")
         if anchor:
@@ -281,10 +293,588 @@ def get_time_anchor_epoch(turns: list[dict]) -> int | None:
                 from dateutil.parser import parse as dateparse
 
                 dt = dateparse(anchor.replace("-", " "))
-                return int(dt.timestamp())
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                else:
+                    dt = dt.astimezone(timezone.utc)
+                return dt.isoformat(), int(dt.timestamp())
             except Exception:
-                pass
-    return None
+                raise ValueError(f"Invalid BEAM time_anchor: {anchor!r}") from None
+    return None, None
+
+
+def get_time_anchor_epoch(turns: list[dict]) -> int | None:
+    """Backward-compatible wrapper for callers that only need epoch seconds."""
+    return get_time_anchor_observation(turns)[1]
+
+
+def _normalise_text(text: str) -> str:
+    return re.sub(r"\s+", " ", text).strip().lower()
+
+
+def _source_coverage_snippet(text: str) -> str:
+    normalised = _normalise_text(text)
+    return normalised if len(normalised) <= 240 else normalised[:240]
+
+
+def _flatten_source_chat_ids(raw: Any) -> list[str]:
+    if raw is None:
+        return []
+    if isinstance(raw, dict):
+        ids: list[str] = []
+        for value in raw.values():
+            ids.extend(_flatten_source_chat_ids(value))
+        return ids
+    if isinstance(raw, (list, tuple, set)):
+        ids = []
+        for value in raw:
+            ids.extend(_flatten_source_chat_ids(value))
+        return ids
+    return [str(raw)]
+
+
+def collect_expected_source_turns(
+    dataset: dict[str, list[dict]],
+    chat_sizes: list[str],
+    conv_indices: list[int],
+    q_type_filter: set[str] | None = None,
+    question_id_filter: set[str] | None = None,
+) -> dict[str, str]:
+    """Collect source turns referenced by selected BEAM questions."""
+    expected: dict[str, str] = {}
+    for size in chat_sizes:
+        convs = dataset.get(size, [])
+        for ci in [i for i in conv_indices if i < len(convs)]:
+            conv = convs[ci]
+            turn_by_id: dict[str, str] = {}
+            for batch in parse_beam_chat(conv.get("chat", [])):
+                for turn in batch:
+                    turn_id = turn.get("id", turn.get("turn_id", turn.get("chat_id")))
+                    content = turn.get("content", "")
+                    if turn_id is not None and content:
+                        turn_by_id[str(turn_id)] = content
+
+            questions = extract_probing_questions(conv)
+            if q_type_filter:
+                questions = [q for q in questions if q.get("question_type") in q_type_filter]
+
+            for qi, question in enumerate(questions):
+                qid = f"{size}_{ci}_q{qi}_{question.get('question_type', 'unknown')}"
+                if question_id_filter and qid not in question_id_filter:
+                    continue
+                for source_id in _flatten_source_chat_ids(question.get("source_chat_ids", [])):
+                    content = turn_by_id.get(source_id)
+                    if content:
+                        expected[f"{size}_{ci}:{source_id}"] = content
+    return expected
+
+
+def collect_expected_observation_dates(
+    dataset: dict[str, list[dict]],
+    chat_sizes: list[str],
+    conv_indices: list[int],
+) -> set[str]:
+    """Collect expected BEAM observation-date anchors for selected conversations."""
+    dates: set[str] = set()
+    for size in chat_sizes:
+        convs = dataset.get(size, [])
+        for ci in [i for i in conv_indices if i < len(convs)]:
+            conv = convs[ci]
+            for batch in parse_beam_chat(conv.get("chat", [])):
+                observation_date, _epoch = get_time_anchor_observation(batch)
+                if observation_date:
+                    dates.add(observation_date[:10])
+    return dates
+
+
+def collect_expected_source_turns_by_question(
+    dataset: dict[str, list[dict]],
+    chat_sizes: list[str],
+    conv_indices: list[int],
+    q_type_filter: set[str] | None = None,
+    question_id_filter: set[str] | None = None,
+) -> dict[str, list[dict[str, Any]]]:
+    """Collect source refs per BEAM question without deduplicating duplicates."""
+    expected: dict[str, list[dict[str, Any]]] = {}
+    for size in chat_sizes:
+        convs = dataset.get(size, [])
+        for ci in [i for i in conv_indices if i < len(convs)]:
+            conv = convs[ci]
+            turn_by_id: dict[str, str] = {}
+            for batch in parse_beam_chat(conv.get("chat", [])):
+                for turn in batch:
+                    turn_id = turn.get("id", turn.get("turn_id", turn.get("chat_id")))
+                    content = turn.get("content", "")
+                    if turn_id is not None and content:
+                        turn_by_id[str(turn_id)] = content
+
+            questions = extract_probing_questions(conv)
+            if q_type_filter:
+                questions = [q for q in questions if q.get("question_type") in q_type_filter]
+
+            for qi, question in enumerate(questions):
+                qid = f"{size}_{ci}_q{qi}_{question.get('question_type', 'unknown')}"
+                if question_id_filter and qid not in question_id_filter:
+                    continue
+                refs: list[dict[str, Any]] = []
+                source_ids = _flatten_source_chat_ids(question.get("source_chat_ids", []))
+                for ref_index, source_id in enumerate(source_ids):
+                    content = turn_by_id.get(source_id)
+                    if not content:
+                        continue
+                    refs.append(
+                        {
+                            "source_key": f"{size}_{ci}:{source_id}",
+                            "source_id": source_id,
+                            "ref_index": ref_index,
+                            "snippet": _source_coverage_snippet(content),
+                            "content_len": len(content),
+                        }
+                    )
+                expected[qid] = refs
+    return expected
+
+
+def _classify_retrieval_root_cause(
+    answer_cutoff_diag: dict[str, Any],
+    all_diag: dict[str, Any],
+    source_ref_count: int,
+) -> str:
+    if source_ref_count == 0:
+        return "NO_EXPECTED_SOURCES_DECLARED"
+    if answer_cutoff_diag.get("complete"):
+        return "COMPLETE_IN_ANSWER_CONTEXT"
+    if all_diag.get("complete"):
+        return "RANKED_BELOW_ANSWER_CUTOFF"
+    if all_diag.get("source_hits", 0) > 0:
+        return "PARTIAL_SOURCE_SET_MISS"
+    return "SOURCE_SET_ABSENT_FROM_RETRIEVAL"
+
+
+def _classify_post_score_root_cause(retrieval_root_cause: str, score: float) -> str:
+    if retrieval_root_cause != "COMPLETE_IN_ANSWER_CONTEXT":
+        return retrieval_root_cause
+    if score >= 0.5:
+        return "COMPLETE_IN_ANSWER_CONTEXT_PASS"
+    return "COMPLETE_IN_ANSWER_CONTEXT_FAIL"
+
+
+def compute_source_rank_diagnostics(
+    formatted_results: list[dict[str, Any]],
+    expected_sources: list[dict[str, Any]],
+    answer_cutoff: int,
+) -> dict[str, Any]:
+    """Compute exact-source rank diagnostics without changing retrieval output."""
+    normalised_memories = [
+        _normalise_text(str(result.get("memory", ""))) for result in formatted_results
+    ]
+    source_ranks: list[dict[str, Any]] = []
+    for expected in expected_sources:
+        snippet = expected.get("snippet", "")
+        rank: int | None = None
+        if snippet:
+            for idx, memory in enumerate(normalised_memories, start=1):
+                if snippet in memory:
+                    rank = idx
+                    break
+        source_ranks.append(
+            {
+                "source_key": expected.get("source_key", ""),
+                "source_id": expected.get("source_id", ""),
+                "ref_index": expected.get("ref_index"),
+                "rank": rank,
+                "in_answer_cutoff": rank is not None and rank <= answer_cutoff,
+            }
+        )
+
+    source_ref_count = len(expected_sources)
+    unique_source_count = len({item.get("source_key", "") for item in expected_sources})
+    cutoff_values = sorted({answer_cutoff, *SOURCE_DIAGNOSTIC_CUTOFFS})
+    cutoffs: dict[str, dict[str, Any]] = {}
+    for cutoff in cutoff_values:
+        hits = sum(1 for item in source_ranks if item["rank"] is not None and item["rank"] <= cutoff)
+        cutoffs[cutoff_label(cutoff)] = {
+            "source_hits": hits,
+            "source_total": source_ref_count,
+            "complete": source_ref_count > 0 and hits == source_ref_count,
+            "partial": 0 < hits < source_ref_count,
+        }
+
+    all_hits = sum(1 for item in source_ranks if item["rank"] is not None)
+    cutoffs["all"] = {
+        "source_hits": all_hits,
+        "source_total": source_ref_count,
+        "complete": source_ref_count > 0 and all_hits == source_ref_count,
+        "partial": 0 < all_hits < source_ref_count,
+    }
+
+    answer_label = cutoff_label(answer_cutoff)
+    retrieval_root_cause = _classify_retrieval_root_cause(
+        cutoffs[answer_label],
+        cutoffs["all"],
+        source_ref_count,
+    )
+    return {
+        "answer_cutoff": answer_label,
+        "source_ref_count": source_ref_count,
+        "unique_source_count": unique_source_count,
+        "duplicate_source_refs": source_ref_count - unique_source_count,
+        "cutoffs": cutoffs,
+        "source_ranks": source_ranks,
+        "retrieval_root_cause": retrieval_root_cause,
+        "post_score_root_cause": None,
+    }
+
+
+def compute_source_diagnostics_summary(
+    evaluations: list[dict[str, Any]],
+) -> dict[str, Any]:
+    by_retrieval_root_cause: dict[str, int] = defaultdict(int)
+    by_post_score_root_cause: dict[str, int] = defaultdict(int)
+    by_question_type: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
+    source_hits_by_cutoff: dict[str, dict[str, int]] = {}
+
+    for evaluation in evaluations:
+        diagnostics = evaluation.get("source_diagnostics") or {}
+        retrieval_cause = diagnostics.get("retrieval_root_cause", "UNKNOWN")
+        post_score_cause = diagnostics.get("post_score_root_cause") or retrieval_cause
+        question_type = evaluation.get("question_type", "unknown")
+        by_retrieval_root_cause[retrieval_cause] += 1
+        by_post_score_root_cause[post_score_cause] += 1
+        by_question_type[question_type][post_score_cause] += 1
+
+        for label, cutoff_diag in (diagnostics.get("cutoffs") or {}).items():
+            aggregate = source_hits_by_cutoff.setdefault(
+                label,
+                {"hits": 0, "total": 0, "complete_questions": 0, "partial_questions": 0},
+            )
+            aggregate["hits"] += int(cutoff_diag.get("source_hits", 0) or 0)
+            aggregate["total"] += int(cutoff_diag.get("source_total", 0) or 0)
+            if cutoff_diag.get("complete"):
+                aggregate["complete_questions"] += 1
+            if cutoff_diag.get("partial"):
+                aggregate["partial_questions"] += 1
+
+    return {
+        "by_retrieval_root_cause": dict(sorted(by_retrieval_root_cause.items())),
+        "by_post_score_root_cause": dict(sorted(by_post_score_root_cause.items())),
+        "by_question_type": {
+            key: dict(sorted(value.items())) for key, value in sorted(by_question_type.items())
+        },
+        "source_hits_by_cutoff": dict(sorted(source_hits_by_cutoff.items())),
+    }
+
+
+def _table_exists(conn: sqlite3.Connection, table: str) -> bool:
+    row = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name = ?",
+        (table,),
+    ).fetchone()
+    return row is not None
+
+
+def _table_columns(conn: sqlite3.Connection, table: str) -> set[str]:
+    if not _table_exists(conn, table):
+        return set()
+    return {row[1] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+
+
+def _metric_aggregate(conn: sqlite3.Connection, metric: str, aggregate: str) -> float | None:
+    if not _table_exists(conn, "metrics"):
+        return None
+    columns = _table_columns(conn, "metrics")
+    metric_col = "metric" if "metric" in columns else "name" if "name" in columns else None
+    value_col = "value" if "value" in columns else "metric_value" if "metric_value" in columns else None
+    if not metric_col or not value_col:
+        return None
+    row = conn.execute(
+        f"SELECT {aggregate}(CAST({value_col} AS REAL)) FROM metrics WHERE {metric_col} = ?",
+        (metric,),
+    ).fetchone()
+    return None if row is None or row[0] is None else float(row[0])
+
+
+def compute_exact_source_coverage(
+    conn: sqlite3.Connection,
+    expected_source_turns: dict[str, str],
+) -> dict[str, Any]:
+    corpus_parts: list[str] = []
+    table_to_columns = {
+        "concepts": ("summary", "data"),
+        "verbatim_fragments": ("content",),
+        "fts_verbatim": ("full_content", "user_content", "assistant_content", "content"),
+    }
+    for table, columns in table_to_columns.items():
+        existing = [col for col in columns if col in _table_columns(conn, table)]
+        if not existing:
+            continue
+        for row in conn.execute(f"SELECT {', '.join(existing)} FROM {table}"):
+            for value in row:
+                if value:
+                    corpus_parts.append(str(value))
+
+    corpus = _normalise_text(" ".join(corpus_parts))
+    covered: list[str] = []
+    missing: list[str] = []
+    for source_key, content in expected_source_turns.items():
+        snippet = _source_coverage_snippet(content)
+        if snippet and snippet in corpus:
+            covered.append(source_key)
+        else:
+            missing.append(source_key)
+
+    return {
+        "covered": len(covered),
+        "total": len(expected_source_turns),
+        "missing": missing[:20],
+    }
+
+
+def _decode_json_object(value: Any) -> dict[str, Any]:
+    if isinstance(value, dict):
+        return value
+    if not isinstance(value, str) or not value.strip():
+        return {}
+    try:
+        parsed = json.loads(value)
+    except json.JSONDecodeError:
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def _nested_get(data: dict[str, Any], path: tuple[str, ...]) -> Any:
+    value: Any = data
+    for key in path:
+        if not isinstance(value, dict):
+            return None
+        value = value.get(key)
+    return value
+
+
+def _has_beam_source_marker(summary: str, data: dict[str, Any]) -> bool:
+    if "beam_source_message" in summary:
+        return True
+    signals = data.get("signals")
+    if isinstance(signals, list) and "beam_source_message" in signals:
+        return True
+    if data.get("beam_source_message") is True:
+        return True
+    if _nested_get(data, ("metadata", "beam_source_message")) is True:
+        return True
+    return "beam_source_message" in json.dumps(data, sort_keys=True)
+
+
+def _concept_semantic_date(row: dict[str, Any], data: dict[str, Any]) -> str:
+    candidates = [
+        row.get("original_date"),
+        data.get("original_date"),
+        data.get("benchmark_observation_date"),
+        _nested_get(data, ("metadata", "benchmark_observation_date")),
+    ]
+    for candidate in candidates:
+        if candidate:
+            return str(candidate)
+    return ""
+
+
+def _concept_any_date(row: dict[str, Any], data: dict[str, Any]) -> str:
+    return (
+        _concept_semantic_date(row, data)
+        or str(row.get("valid_from") or "")
+        or str(row.get("created_at") or "")
+    )
+
+
+def compute_source_semantic_temporal_coverage(
+    conn: sqlite3.Connection,
+    expected_observation_dates: set[str] | None = None,
+) -> dict[str, Any]:
+    """Measure whether materialized BEAM source concepts carry benchmark dates."""
+    if not _table_exists(conn, "concepts"):
+        return {
+            "source_concepts": 0,
+            "semantic_dated_source_concepts": 0,
+            "semantic_date_coverage_ratio": 0.0,
+            "expected_anchor_match_ratio": 0.0,
+            "run_wallclock_cluster_ratio": 0.0,
+            "date_distribution": {},
+        }
+
+    columns = _table_columns(conn, "concepts")
+    selected = [
+        col
+        for col in ("summary", "data", "original_date", "valid_from", "created_at")
+        if col in columns
+    ]
+    if "summary" not in selected:
+        return {
+            "source_concepts": 0,
+            "semantic_dated_source_concepts": 0,
+            "semantic_date_coverage_ratio": 0.0,
+            "expected_anchor_match_ratio": 0.0,
+            "run_wallclock_cluster_ratio": 0.0,
+            "date_distribution": {},
+        }
+
+    source_count = 0
+    semantic_dated = 0
+    expected_anchor_matches = 0
+    any_date_prefix_counts: dict[str, int] = defaultdict(int)
+    semantic_date_prefix_counts: dict[str, int] = defaultdict(int)
+    selected_sql = ", ".join(selected)
+
+    for values in conn.execute(f"SELECT {selected_sql} FROM concepts"):
+        row = dict(zip(selected, values, strict=False))
+        summary = str(row.get("summary") or "")
+        data = _decode_json_object(row.get("data"))
+        if not _has_beam_source_marker(summary, data):
+            continue
+        source_count += 1
+        any_date = _concept_any_date(row, data)
+        if any_date and (
+            not expected_observation_dates or any_date[:10] not in expected_observation_dates
+        ):
+            any_date_prefix_counts[any_date[:16]] += 1
+        semantic_date = _concept_semantic_date(row, data)
+        if semantic_date:
+            semantic_dated += 1
+            semantic_date_prefix_counts[semantic_date[:10]] += 1
+            if expected_observation_dates and semantic_date[:10] in expected_observation_dates:
+                expected_anchor_matches += 1
+
+    coverage_ratio = (semantic_dated / source_count) if source_count else 0.0
+    anchor_match_ratio = (expected_anchor_matches / semantic_dated) if semantic_dated else 0.0
+    largest_any_date_cluster = max(any_date_prefix_counts.values(), default=0)
+    cluster_ratio = (largest_any_date_cluster / source_count) if source_count else 0.0
+    return {
+        "source_concepts": source_count,
+        "semantic_dated_source_concepts": semantic_dated,
+        "semantic_date_coverage_ratio": coverage_ratio,
+        "expected_anchor_match_ratio": anchor_match_ratio,
+        "run_wallclock_cluster_ratio": cluster_ratio,
+        "date_distribution": dict(sorted(semantic_date_prefix_counts.items())),
+        "largest_any_date_cluster": largest_any_date_cluster,
+    }
+
+
+def audit_pith_benchmark_db(
+    db_path: str,
+    expected_source_turns: dict[str, str],
+    expected_observation_dates: set[str] | None = None,
+) -> dict[str, Any]:
+    """Fail-closed protocol audit for Pith-backed BEAM runs."""
+    failures: list[str] = []
+    with sqlite3.connect(db_path) as conn:
+        budget_floor_breaches = _metric_aggregate(conn, "learn_budget_floor_breaches", "SUM")
+        pipeline_floor_breaches = _metric_aggregate(conn, "session_learn_floor_breach", "SUM")
+        floor_values = [
+            value for value in (budget_floor_breaches, pipeline_floor_breaches) if value is not None
+        ]
+        metric_floor_breaches = max(floor_values) if floor_values else 0.0
+        min_budget_remaining = _metric_aggregate(conn, "learn_budget_remaining", "MIN")
+
+        if metric_floor_breaches != 0:
+            failures.append(f"learn_budget_floor_breaches={metric_floor_breaches:g}")
+
+        if min_budget_remaining is None:
+            failures.append("metrics.learn_budget_remaining missing")
+        elif min_budget_remaining <= 0:
+            failures.append(f"MIN(learn_budget_remaining)={min_budget_remaining:g}")
+
+        concept_columns = _table_columns(conn, "concepts")
+        total_concepts = 0
+        temporal_anchored = 0
+        if _table_exists(conn, "concepts"):
+            total_concepts = conn.execute("SELECT COUNT(*) FROM concepts").fetchone()[0]
+            temporal_columns = [
+                col for col in ("valid_from", "original_date") if col in concept_columns
+            ]
+            if temporal_columns:
+                where = " OR ".join(f"({col} IS NOT NULL AND {col} != '')" for col in temporal_columns)
+                temporal_anchored = conn.execute(
+                    f"SELECT COUNT(*) FROM concepts WHERE {where}"
+                ).fetchone()[0]
+        temporal_ratio = (temporal_anchored / total_concepts) if total_concepts else 0.0
+        if total_concepts <= 0:
+            failures.append("concepts table has zero concepts")
+        elif temporal_ratio < 0.95:
+            failures.append(f"temporal_coverage={temporal_ratio:.3f}")
+
+        source_coverage = compute_exact_source_coverage(conn, expected_source_turns)
+        semantic_temporal = compute_source_semantic_temporal_coverage(
+            conn,
+            expected_observation_dates=expected_observation_dates,
+        )
+        source_required = min(55, source_coverage["total"])
+        if source_coverage["total"] == 0:
+            failures.append("expected source turn set is empty")
+        elif source_coverage["covered"] < source_required:
+            failures.append(
+                f"source_coverage={source_coverage['covered']}/{source_coverage['total']}"
+            )
+        if source_coverage["total"] > 0 and semantic_temporal["source_concepts"] == 0:
+            failures.append("beam_source_concepts=0")
+        elif semantic_temporal["source_concepts"] > 0:
+            semantic_ratio = semantic_temporal["semantic_date_coverage_ratio"]
+            if semantic_ratio < SEMANTIC_TEMPORAL_COVERAGE_MIN:
+                failures.append(f"source_semantic_date_coverage={semantic_ratio:.3f}")
+            if (
+                expected_observation_dates
+                and semantic_temporal["expected_anchor_match_ratio"]
+                < SEMANTIC_TEMPORAL_COVERAGE_MIN
+            ):
+                failures.append(
+                    "source_expected_anchor_match="
+                    f"{semantic_temporal['expected_anchor_match_ratio']:.3f}"
+                )
+            if semantic_temporal["run_wallclock_cluster_ratio"] > RUN_WALLCLOCK_CLUSTER_MAX:
+                failures.append(
+                    "source_date_wallclock_cluster="
+                    f"{semantic_temporal['run_wallclock_cluster_ratio']:.3f}"
+                )
+
+    return {
+        "db_path": db_path,
+        "metrics": {
+            "learn_budget_floor_breaches_sum": metric_floor_breaches,
+            "learn_budget_remaining_min": min_budget_remaining,
+            "total_concepts": total_concepts,
+            "temporal_anchored_concepts": temporal_anchored,
+            "temporal_coverage_ratio": temporal_ratio,
+            "source_coverage": source_coverage,
+            "source_semantic_temporal": semantic_temporal,
+        },
+        "failures": failures,
+        "passed": not failures,
+    }
+
+
+def audit_pith_benchmark_env(
+    env_snapshot: dict[str, str | None],
+    allow_incomplete: bool = False,
+) -> dict[str, Any]:
+    """Validate benchmark env provenance before Pith-backed scoring."""
+    failures: list[str] = []
+    for key in REQUIRED_PITH_BENCHMARK_ENV:
+        value = env_snapshot.get(key)
+        if value is None or str(value).strip() == "":
+            failures.append(f"{key} missing")
+
+    if env_snapshot.get("PITH_BENCHMARK_MODE") not in ("true", "1", "True"):
+        failures.append("PITH_BENCHMARK_MODE must be true/1")
+
+    status = "PASSED"
+    acceptance_eligible = True
+    if failures:
+        status = "WAIVED_DIAGNOSTIC_ONLY" if allow_incomplete else "FAILED"
+        acceptance_eligible = False
+
+    return {
+        "status": status,
+        "required": list(REQUIRED_PITH_BENCHMARK_ENV),
+        "failures": failures,
+        "acceptance_eligible": acceptance_eligible,
+    }
 
 
 # ===============================================================================
@@ -344,7 +934,7 @@ async def ingest_conversation(
     chat_size: str,
     conv_idx: int,
     conversation: dict,
-    mem0: Mem0Client,
+    mem0: Any,
     logger: Any,
     run_id: str,
     output_dir: str,
@@ -430,7 +1020,7 @@ async def ingest_conversation(
         if not chunks:
             continue
 
-        time_epoch = get_time_anchor_epoch(batch_turns)
+        observation_date, time_epoch = get_time_anchor_observation(batch_turns)
 
         if debug_file and f"batch_{batch_idx}_header" not in chunks_already_done:
             time_anchor_str = None
@@ -440,7 +1030,7 @@ async def ingest_conversation(
                     break
             debug_file.write(f"\n{'---' * 27}\n")
             debug_file.write(
-                f"SESSION: batch_{batch_idx}  |  Date: {time_anchor_str or 'N/A'}  "
+                f"SESSION: batch_{batch_idx}  |  Date: {observation_date or time_anchor_str or 'N/A'}  "
                 f"|  Epoch: {time_epoch}  |  Chunks: {len(chunks)}\n"
             )
             debug_file.write(f"{'---' * 27}\n\n")
@@ -473,7 +1063,12 @@ async def ingest_conversation(
                     debug_file.write(f"  {msg['role']}: {msg['content']}\n")
                 debug_file.write("\n")
 
-            response = await mem0.add(messages, user_id, timestamp=time_epoch)
+            response = await mem0.add(
+                messages,
+                user_id,
+                observation_date=observation_date,
+                timestamp=time_epoch,
+            )
 
             if response is not None:
                 total_processed += 1
@@ -665,7 +1260,7 @@ async def process_question(
     chat_size: str,
     conv_idx: int,
     user_id: str,
-    mem0: Mem0Client,
+    mem0: Any,
     answerer: LLMClient,
     judge_llm: LLMClient,
     cutoffs: list[int],
@@ -674,6 +1269,11 @@ async def process_question(
     logger: Any,
     score_debug: bool = False,
     conversation_meta: dict | None = None,
+    expected_sources: list[dict[str, Any]] | None = None,
+    answer_cutoff: int | None = None,
+    beam_source_set_rerank: bool = False,
+    beam_source_context_pack: bool = False,
+    beam_source_set_assembly: bool = False,
 ) -> dict[str, Any]:
     """Process a single question: search + answer + rubric judge at multiple cutoffs.
 
@@ -684,15 +1284,34 @@ async def process_question(
     question_id = f"{chat_size}_{conv_idx}_q{qi}_{question_type}"
     question_text = question_data.get("question_text", question_data.get("question", ""))
     rubric = extract_rubric_nuggets(question_data)
+    answer_cutoff = answer_cutoff or (cutoffs[0] if cutoffs else top_k)
 
     # --- Search ---
     start = time.monotonic()
     search_results = await mem0.search(
-        question_text, user_id, top_k=top_k, score_debug=score_debug
+        question_text,
+        user_id,
+        top_k=top_k,
+        rerank=beam_source_set_rerank,
+        score_debug=score_debug,
+        metadata={
+            "benchmark": "beam",
+            "answer_window": answer_cutoff,
+            "question_id": question_id,
+            "question_type": question_type,
+            "source_context_pack": beam_source_context_pack,
+            "source_set_assembly": beam_source_set_assembly,
+            "source_chat_ids": question_data.get("source_chat_ids", []),
+        },
     )
     search_latency = (time.monotonic() - start) * 1000
 
     formatted, query_debug = format_search_results(search_results)
+    source_diagnostics = compute_source_rank_diagnostics(
+        formatted,
+        expected_sources or [],
+        answer_cutoff,
+    )
 
     result: dict[str, Any] = {
         "question_id": question_id,
@@ -713,6 +1332,7 @@ async def process_question(
             "search_latency_ms": round(search_latency, 1),
             "total_results": len(formatted),
         },
+        "source_diagnostics": source_diagnostics,
     }
     if query_debug:
         result["retrieval"]["query_debug"] = query_debug
@@ -775,6 +1395,11 @@ async def process_question(
             "memories_evaluated": len(sliced),
             "nugget_scores": nugget_scores,
         }
+        if label == source_diagnostics["answer_cutoff"]:
+            source_diagnostics["post_score_root_cause"] = _classify_post_score_root_cause(
+                source_diagnostics["retrieval_root_cause"],
+                avg_score,
+            )
 
         # Event ordering: additionally compute Kendall tau-b
         if question_type == "event_ordering":
@@ -934,6 +1559,12 @@ def parse_args() -> argparse.Namespace:
         help="Skip answer+judge, only ingest+search",
     )
     parser.add_argument(
+        "--predict-only-candidates",
+        action="store_true",
+        dest="predict_only",
+        help="Alias for --predict-only; writes a replayable live candidate artifact",
+    )
+    parser.add_argument(
         "--evaluate-only",
         action="store_true",
         help="Skip ingest+search, evaluate existing predict results",
@@ -945,6 +1576,21 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Include score breakdowns in search output",
     )
+    parser.add_argument(
+        "--beam-source-set-rerank",
+        action="store_true",
+        help="Enable rejected benchmark-only BEAM source-set reranking for historical comparison only",
+    )
+    parser.add_argument(
+        "--beam-source-context-pack",
+        action="store_true",
+        help="Enable benchmark-only BEAM source-grounded context packing after offline replay gate",
+    )
+    parser.add_argument(
+        "--beam-source-set-assembly",
+        action="store_true",
+        help="Enable benchmark-only BEAM source-set assembly compiler",
+    )
     parser.add_argument("--run-id", default=None, help="Reuse a specific run_id for resume")
     parser.add_argument(
         "--dataset-cache-dir", default=None, help="Local cache for HF dataset"
@@ -954,13 +1600,29 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help="Comma-separated question types to evaluate (default: all)",
     )
+    parser.add_argument(
+        "--question-ids-file",
+        default=None,
+        help="Path to a JSON array of BEAM question_ids to process in Phase 2",
+    )
     parser.add_argument("--rpm", type=int, default=200, help="Requests per minute for LLM")
-    parser.add_argument("--backend", default="oss", choices=["oss", "cloud"],
-                        help="Mem0 backend: 'oss' for self-hosted server (default), 'cloud' for api.mem0.ai")
+    parser.add_argument("--backend", default="oss", choices=["oss", "cloud", "pith"],
+                        help="Backend: 'oss' or 'cloud' for Mem0, 'pith' for a live Pith HTTP server")
     parser.add_argument("--mem0-host", default=None,
                         help="Mem0 server URL")
     parser.add_argument("--mem0-api-key", default=None,
                         help="Mem0 API key (cloud mode only)")
+    parser.add_argument("--pith-host", default=None,
+                        help="Pith server URL (default: http://127.0.0.1:8000)")
+    parser.add_argument("--pith-api-key", default=None,
+                        help="Pith API key (falls back to PITH_API_KEY env var)")
+    parser.add_argument("--pith-db-path", default=None,
+                        help="Path to the Pith SQLite DB for protocol integrity checks")
+    parser.add_argument(
+        "--allow-incomplete-benchmark-env",
+        action="store_true",
+        help="Allow Pith runs with incomplete benchmark env as diagnostic-only output",
+    )
     return parser.parse_args()
 
 
@@ -983,6 +1645,16 @@ def _parse_conversation_indices(spec: str) -> list[int]:
     return sorted(set(indices))
 
 
+def _load_question_id_filter(path: str | None) -> set[str] | None:
+    if not path:
+        return None
+    with open(path, "r", encoding="utf-8") as f:
+        data = json.load(f)
+    if not isinstance(data, list) or not all(isinstance(item, str) for item in data):
+        raise ValueError("--question-ids-file must point to a JSON array of strings")
+    return set(data)
+
+
 # ===============================================================================
 # MAIN
 # ===============================================================================
@@ -1003,11 +1675,13 @@ async def async_main() -> None:
     q_type_filter = (
         set(args.question_types.split(",")) if args.question_types else None
     )
+    question_id_filter = _load_question_id_filter(args.question_ids_file)
 
     run_id = args.run_id or uuid.uuid4().hex[:8]
     output_dir = os.path.join(args.output_dir, f"predicted_{args.project_name}")
     os.makedirs(output_dir, exist_ok=True)
     cache_dir = args.dataset_cache_dir or DEFAULT_DATASET_DIR
+    pith_db_path = args.pith_db_path or os.getenv("PITH_DB_PATH")
 
     print(f"BEAM Benchmark | project={args.project_name} run_id={run_id}")
     print(f"  Answerer: {args.answerer_model} ({args.provider})")
@@ -1015,18 +1689,77 @@ async def async_main() -> None:
     print(f"  Chat sizes: {args.chat_sizes}")
     print(f"  Conversations: {args.conversations}")
     print(f"  Cutoffs: {args.top_k_cutoffs}")
+    if args.question_ids_file:
+        print(f"  Question IDs: {args.question_ids_file}")
 
     # Download dataset
     dataset = download_dataset(chat_sizes, cache_dir, logger)
 
     # Init clients
     backend = os.getenv("MEM0_BACKEND", args.backend)
-    mem0 = Mem0Client(
-        mode=backend,
-        host=args.mem0_host,
-        api_key=args.mem0_api_key if backend == "cloud" else None,
-        rpm=args.rpm,
-    )
+    benchmark_protocol: dict[str, Any] = {
+        "backend": backend,
+        "run_id": run_id,
+        "env_snapshot": {
+            "PITH_BENCHMARK_MODE": os.getenv("PITH_BENCHMARK_MODE"),
+            "PITH_BENCHMARK_DEDUP_BYPASS": os.getenv("PITH_BENCHMARK_DEDUP_BYPASS"),
+            "PITH_MAX_INSIGHTS_PER_CALL": os.getenv("PITH_MAX_INSIGHTS_PER_CALL"),
+            "PITH_DB_PATH": pith_db_path,
+        },
+    }
+    if backend == "pith":
+        pith_api_key = args.pith_api_key or os.getenv("PITH_API_KEY")
+        if not pith_api_key:
+            print("PITH_API_KEY is required for --backend pith")
+            sys.exit(2)
+        if not pith_db_path:
+            print("--pith-db-path or PITH_DB_PATH is required for --backend pith")
+            sys.exit(2)
+        pith_db_path = os.path.abspath(pith_db_path)
+        benchmark_protocol["env_snapshot"]["PITH_DB_PATH"] = pith_db_path
+        env_gate = audit_pith_benchmark_env(
+            benchmark_protocol["env_snapshot"],
+            allow_incomplete=args.allow_incomplete_benchmark_env,
+        )
+        benchmark_protocol["env_gate"] = env_gate
+        if env_gate["status"] == "FAILED":
+            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            failed_path = os.path.join(
+                args.output_dir,
+                f"beam_results_{timestamp}_protocol_failed.json",
+            )
+            save_result_json(
+                failed_path,
+                {
+                    "metadata": {
+                        "benchmark": "beam",
+                        "project_name": args.project_name,
+                        "run_id": run_id,
+                        "timestamp": timestamp,
+                        "benchmark_protocol": benchmark_protocol,
+                    },
+                    "metrics_by_cutoff": {},
+                    "evaluations": [],
+                },
+            )
+            print("\nPith benchmark env gate failed:")
+            for failure in env_gate["failures"]:
+                print(f"  - {failure}")
+            print("Use --allow-incomplete-benchmark-env only for diagnostic-only runs.")
+            print(f"Protocol failure report saved to: {failed_path}")
+            return
+        mem0 = PithClient(
+            host=args.pith_host or os.getenv("PITH_HOST", "http://127.0.0.1:8000"),
+            api_key=pith_api_key,
+            rpm=args.rpm,
+        )
+    else:
+        mem0 = Mem0Client(
+            mode=backend,
+            host=args.mem0_host,
+            api_key=args.mem0_api_key if backend == "cloud" else None,
+            rpm=args.rpm,
+        )
     answerer = LLMClient(
         model=args.answerer_model, provider=args.provider, rpm=args.rpm
     )
@@ -1037,6 +1770,18 @@ async def async_main() -> None:
     shutdown = GracefulShutdown()
 
     all_evaluations: list[dict] = []
+    expected_sources_by_question = collect_expected_source_turns_by_question(
+        dataset=dataset,
+        chat_sizes=chat_sizes,
+        conv_indices=conv_indices,
+        q_type_filter=q_type_filter,
+        question_id_filter=question_id_filter,
+    )
+    expected_observation_dates = collect_expected_observation_dates(
+        dataset=dataset,
+        chat_sizes=chat_sizes,
+        conv_indices=conv_indices,
+    )
 
     # Load existing results for resume / evaluate-only
     if args.resume or args.evaluate_only:
@@ -1108,6 +1853,46 @@ async def async_main() -> None:
                 print("Shutdown requested -- progress saved. Re-run to resume.")
                 return
 
+            if backend == "pith":
+                expected_source_turns = collect_expected_source_turns(
+                    dataset=dataset,
+                    chat_sizes=chat_sizes,
+                    conv_indices=conv_indices,
+                    q_type_filter=q_type_filter,
+                    question_id_filter=question_id_filter,
+                )
+                integrity = audit_pith_benchmark_db(
+                    pith_db_path,
+                    expected_source_turns,
+                    expected_observation_dates=expected_observation_dates,
+                )
+                benchmark_protocol["integrity_gate"] = integrity
+                if integrity["failures"]:
+                    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+                    failed_path = os.path.join(
+                        args.output_dir,
+                        f"beam_results_{timestamp}_integrity_failed.json",
+                    )
+                    save_result_json(
+                        failed_path,
+                        {
+                            "metadata": {
+                                "benchmark": "beam",
+                                "project_name": args.project_name,
+                                "run_id": run_id,
+                                "timestamp": timestamp,
+                                "benchmark_protocol": benchmark_protocol,
+                            },
+                            "metrics_by_cutoff": {},
+                            "evaluations": all_evaluations,
+                        },
+                    )
+                    print("\nPith protocol integrity gate failed:")
+                    for failure in integrity["failures"]:
+                        print(f"  - {failure}")
+                    print(f"Integrity failure report saved to: {failed_path}")
+                    return
+
             # === Phase 2: Search + Answer + Judge ===
             all_questions: list[tuple] = []
             for size in chat_sizes:
@@ -1139,12 +1924,15 @@ async def async_main() -> None:
                     }
 
                     for qi, q in enumerate(questions):
-                        all_questions.append((q, qi, size, ci, user_id, conv_meta))
+                        question_id = f"{size}_{ci}_q{qi}_{q.get('question_type', 'unknown')}"
+                        if question_id_filter and question_id not in question_id_filter:
+                            continue
+                        all_questions.append((q, qi, size, ci, user_id, conv_meta, question_id))
 
             # Count already done
             already_done = sum(
                 1
-                for q, qi, size, ci, _, _ in all_questions
+                for q, qi, size, ci, _, _, _ in all_questions
                 if f"{size}_{ci}_q{qi}_{q.get('question_type', 'unknown')}" in existing_ids
             )
             remaining = len(all_questions) - already_done
@@ -1161,7 +1949,7 @@ async def async_main() -> None:
                     desc="Questions",
                 )
 
-                for q_data, qi, size, ci, uid, meta in all_questions:
+                for q_data, qi, size, ci, uid, meta, question_id in all_questions:
                     qid = f"{size}_{ci}_q{qi}_{q_data.get('question_type', 'unknown')}"
 
                     if shutdown.requested:
@@ -1185,6 +1973,11 @@ async def async_main() -> None:
                         logger=logger,
                         score_debug=args.score_debug,
                         conversation_meta=meta,
+                        expected_sources=expected_sources_by_question.get(question_id, []),
+                        answer_cutoff=cutoffs[0] if cutoffs else args.top_k,
+                        beam_source_set_rerank=args.beam_source_set_rerank,
+                        beam_source_context_pack=args.beam_source_context_pack,
+                        beam_source_set_assembly=args.beam_source_set_assembly,
                     )
 
                     # Save per-question checkpoint
@@ -1196,42 +1989,46 @@ async def async_main() -> None:
 
                 pbar.close()
 
-    # === Metrics ===
-    if not args.predict_only and all_evaluations:
-        has_cutoffs = any("cutoff_results" in e for e in all_evaluations)
-        if has_cutoffs:
+    # === Metrics / Unified Artifact ===
+    if all_evaluations:
+        source_diagnostics_summary = compute_source_diagnostics_summary(all_evaluations)
+        metrics_by_cutoff: dict[str, Any] = {}
+        if not args.predict_only and any("cutoff_results" in e for e in all_evaluations):
             metrics_by_cutoff = compute_beam_metrics(all_evaluations, cutoffs)
             display_results(metrics_by_cutoff, cutoffs)
 
-            # Save unified result JSON
-            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-            unified_path = os.path.join(
-                args.output_dir, f"beam_results_{timestamp}.json"
-            )
-            save_result_json(
-                unified_path,
-                {
-                    "metadata": {
-                        "benchmark": "beam",
-                        "project_name": args.project_name,
-                        "run_id": run_id,
-                        "timestamp": timestamp,
-                        "answerer_model": args.answerer_model,
-                        "judge_model": args.judge_model,
-                        "provider": args.provider,
-                        "judge_provider": judge_provider,
-                        "top_k": args.top_k,
-                        "top_k_cutoffs": [cutoff_label(c) for c in cutoffs],
-                        "chat_sizes": chat_sizes,
-                        "conversations": args.conversations,
-                        "total_questions": len(all_evaluations),
-                        "question_types": q_type_filter or BEAM_QUESTION_TYPES,
-                    },
-                    "metrics_by_cutoff": metrics_by_cutoff,
-                    "evaluations": all_evaluations,
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        suffix = "_predict_only_candidates" if args.predict_only else ""
+        unified_path = os.path.join(
+            args.output_dir, f"beam_results_{timestamp}{suffix}.json"
+        )
+        save_result_json(
+            unified_path,
+            {
+                "metadata": {
+                    "benchmark": "beam",
+                    "project_name": args.project_name,
+                    "run_id": run_id,
+                    "timestamp": timestamp,
+                    "mode": "predict_only_candidates" if args.predict_only else "scored",
+                    "answerer_model": None if args.predict_only else args.answerer_model,
+                    "judge_model": None if args.predict_only else args.judge_model,
+                    "provider": args.provider,
+                    "judge_provider": None if args.predict_only else judge_provider,
+                    "top_k": args.top_k,
+                    "top_k_cutoffs": [cutoff_label(c) for c in cutoffs],
+                    "chat_sizes": chat_sizes,
+                    "conversations": args.conversations,
+                    "total_questions": len(all_evaluations),
+                    "question_types": q_type_filter or BEAM_QUESTION_TYPES,
+                    "benchmark_protocol": benchmark_protocol,
                 },
-            )
-            print(f"\nResults saved to: {unified_path}")
+                "source_diagnostics_summary": source_diagnostics_summary,
+                "metrics_by_cutoff": metrics_by_cutoff,
+                "evaluations": all_evaluations,
+            },
+        )
+        print(f"\nResults saved to: {unified_path}")
 
     print(f"\nTotal questions processed: {len(all_evaluations)}")
 

@@ -1,0 +1,1255 @@
+from __future__ import annotations
+
+import asyncio
+import inspect
+import json
+from pathlib import Path
+import sqlite3
+import sys
+
+import pytest
+
+from benchmarks.beam.run import (
+    _flatten_source_chat_ids,
+    audit_pith_benchmark_env,
+    audit_pith_benchmark_db,
+    collect_expected_observation_dates,
+    compute_source_diagnostics_summary,
+    compute_exact_source_coverage,
+    compute_source_rank_diagnostics,
+    compute_source_semantic_temporal_coverage,
+    get_time_anchor_observation,
+    parse_args,
+)
+from benchmarks.beam.replay_source_context_pack import (
+    classify_source_set_replay_category,
+    evaluate_replay_acceptance,
+    evaluate_saved_rank_labels,
+    replay_candidate_surface,
+    replay_evaluation,
+    summarize_replay_category_deltas,
+)
+from benchmarks.beam.source_set_assembly import (
+    assemble_beam_source_set_context,
+    build_evidence_slots,
+    build_beam_retrieval_plan,
+    build_beam_source_set_bundles,
+    compute_all_candidate_coverage,
+    extract_evidence_atoms,
+    extract_query_anchors,
+)
+from benchmarks.common.pith_client import PithClient
+
+
+def test_time_anchor_observation_returns_iso_and_epoch() -> None:
+    iso_value, epoch = get_time_anchor_observation(
+        [{"time_anchor": "2024-01-02T03:04:05Z"}]
+    )
+
+    assert iso_value == "2024-01-02T03:04:05+00:00"
+    assert epoch == 1704164645
+
+
+def test_collect_expected_observation_dates_from_selected_conversation() -> None:
+    dataset = {
+        "100K": [
+                {
+                    "chat": [
+                        {
+                            "turns": [
+                                {
+                                    "role": "user",
+                                    "content": "source",
+                                "time_anchor": "2024-01-02T03:04:05Z",
+                            }
+                        ]
+                    }
+                ]
+            }
+        ]
+    }
+
+    dates = collect_expected_observation_dates(dataset, ["100K"], [0])
+
+    assert dates == {"2024-01-02"}
+
+
+def test_invalid_time_anchor_raises() -> None:
+    with pytest.raises(ValueError, match="Invalid BEAM time_anchor"):
+        get_time_anchor_observation([{"time_anchor": "definitely-not-a-date"}])
+
+
+def test_flatten_source_chat_ids_handles_nested_shapes() -> None:
+    assert _flatten_source_chat_ids({"a": [1, "2"], "b": {"c": [3]}}) == [
+        "1",
+        "2",
+        "3",
+    ]
+
+
+def test_compute_exact_source_coverage_reads_metric_column_schema() -> None:
+    conn = sqlite3.connect(":memory:")
+    conn.execute("CREATE TABLE concepts (summary TEXT, data TEXT)")
+    conn.execute("CREATE TABLE verbatim_fragments (content TEXT)")
+    conn.execute("CREATE TABLE fts_verbatim (full_content TEXT, user_content TEXT)")
+    conn.execute(
+        "INSERT INTO concepts VALUES (?, ?)",
+        ("The source customer chose the cobalt launch plan.", "{}"),
+    )
+
+    coverage = compute_exact_source_coverage(
+        conn,
+        {"100K_0:7": "The source customer chose the cobalt launch plan."},
+    )
+
+    assert coverage["covered"] == 1
+    assert coverage["total"] == 1
+
+
+def test_audit_uses_min_budget_remaining_not_sum(tmp_path) -> None:
+    db_path = tmp_path / "pith.db"
+    conn = sqlite3.connect(db_path)
+    conn.execute("CREATE TABLE metrics (metric TEXT, value REAL)")
+    conn.executemany(
+        "INSERT INTO metrics VALUES (?, ?)",
+        [
+            ("learn_budget_floor_breaches", 0),
+            ("learn_budget_remaining", 7),
+            ("learn_budget_remaining", 0),
+        ],
+    )
+    conn.execute(
+        "CREATE TABLE concepts (summary TEXT, data TEXT, valid_from TEXT, original_date TEXT)"
+    )
+    conn.execute(
+        "INSERT INTO concepts VALUES (?, ?, ?, ?)",
+        (
+            "The source customer chose the cobalt launch plan.",
+            "{}",
+            "2024-01-02T03:04:05+00:00",
+            "2024-01-02T03:04:05+00:00",
+        ),
+    )
+    conn.commit()
+    conn.close()
+
+    audit = audit_pith_benchmark_db(
+        str(db_path),
+        {"100K_0:7": "The source customer chose the cobalt launch plan."},
+    )
+
+    assert audit["metrics"]["learn_budget_remaining_min"] == 0
+    assert "MIN(learn_budget_remaining)=0" in audit["failures"]
+
+
+def _make_protocol_db(db_path, concept_rows: list[tuple[str, str, str, str | None]]) -> None:
+    conn = sqlite3.connect(db_path)
+    conn.execute("CREATE TABLE metrics (metric TEXT, value REAL)")
+    conn.executemany(
+        "INSERT INTO metrics VALUES (?, ?)",
+        [
+            ("learn_budget_floor_breaches", 0),
+            ("learn_budget_remaining", 7),
+        ],
+    )
+    conn.execute(
+        "CREATE TABLE concepts (summary TEXT, data TEXT, valid_from TEXT, original_date TEXT)"
+    )
+    conn.executemany("INSERT INTO concepts VALUES (?, ?, ?, ?)", concept_rows)
+    conn.commit()
+    conn.close()
+
+
+def test_semantic_temporal_gate_fails_wallclock_only_source_dates(tmp_path) -> None:
+    db_path = tmp_path / "pith.db"
+    source = "The source customer chose the cobalt launch plan."
+    _make_protocol_db(
+        db_path,
+        [
+            (
+                source,
+                json.dumps({"signals": ["beam_source_message"]}),
+                "2026-04-21T21:56:15+00:00",
+                None,
+            )
+        ],
+    )
+
+    audit = audit_pith_benchmark_db(
+        str(db_path),
+        {"100K_0:7": source},
+        expected_observation_dates={"2024-01-02"},
+    )
+
+    assert "source_semantic_date_coverage=0.000" in audit["failures"]
+    assert "source_date_wallclock_cluster=1.000" in audit["failures"]
+
+
+def test_semantic_temporal_gate_accepts_benchmark_source_dates(tmp_path) -> None:
+    db_path = tmp_path / "pith.db"
+    source = "The source customer chose the cobalt launch plan."
+    data = {
+        "signals": ["beam_source_message"],
+        "metadata": {"benchmark_observation_date": "2024-01-02T03:04:05+00:00"},
+    }
+    _make_protocol_db(
+        db_path,
+        [
+            (
+                source,
+                json.dumps(data),
+                "2026-04-21T21:56:15+00:00",
+                "2024-01-02T03:04:05+00:00",
+            )
+        ],
+    )
+
+    audit = audit_pith_benchmark_db(
+        str(db_path),
+        {"100K_0:7": source},
+        expected_observation_dates={"2024-01-02"},
+    )
+
+    assert audit["passed"] is True
+    assert audit["metrics"]["source_semantic_temporal"][
+        "semantic_date_coverage_ratio"
+    ] == 1.0
+
+
+def test_compute_source_semantic_temporal_coverage_detects_metadata_dates() -> None:
+    conn = sqlite3.connect(":memory:")
+    conn.execute(
+        "CREATE TABLE concepts (summary TEXT, data TEXT, valid_from TEXT, original_date TEXT)"
+    )
+    conn.execute(
+        "INSERT INTO concepts VALUES (?, ?, ?, ?)",
+        (
+            "source fact",
+            json.dumps(
+                {
+                    "signals": ["beam_source_message"],
+                    "metadata": {"benchmark_observation_date": "2024-01-02T00:00:00+00:00"},
+                }
+            ),
+            "",
+            "",
+        ),
+    )
+
+    coverage = compute_source_semantic_temporal_coverage(
+        conn,
+        expected_observation_dates={"2024-01-02"},
+    )
+
+    assert coverage["source_concepts"] == 1
+    assert coverage["semantic_dated_source_concepts"] == 1
+    assert coverage["expected_anchor_match_ratio"] == 1.0
+
+
+def test_pith_client_materializes_source_messages_as_client_concepts() -> None:
+    concepts = PithClient._source_extracted_concepts(
+        [
+            {
+                "role": "user",
+                "content": "This exact BEAM source message must be retained for retrieval evidence.",
+            }
+        ],
+        observation_date="2024-01-02T03:04:05+00:00",
+        timestamp=1704164645,
+    )
+
+    assert concepts[0]["summary"].startswith("This exact BEAM source message")
+    assert concepts[0]["concept_type"] == "observation"
+    assert concepts[0]["signals"] == ["beam_source_message"]
+    assert concepts[0]["original_date"] == "2024-01-02T03:04:05+00:00"
+    assert concepts[0]["metadata"] == {
+        "beam_source_message": True,
+        "beam_role": "user",
+        "benchmark_observation_date": "2024-01-02T03:04:05+00:00",
+        "benchmark_timestamp": 1704164645,
+    }
+
+
+def test_pith_search_prefers_benchmark_metadata_date() -> None:
+    client = PithClient()
+
+    async def fake_search(_payload, _user_id):
+        return {
+            "activated_concepts": [
+                {
+                    "concept_id": "c1",
+                    "summary": "source fact",
+                    "relevance_score": 0.9,
+                    "confidence": 0.85,
+                    "valid_from": "2026-04-21T22:00:00+00:00",
+                    "metadata": {
+                        "benchmark_observation_date": "2024-01-02T03:04:05+00:00"
+                    },
+                }
+            ]
+        }
+
+    client._conversation_search = fake_search  # type: ignore[method-assign]
+    result = asyncio.run(client.search("source?", "beam-user", top_k=5))
+
+    assert result["results"][0]["created_at"] == "2024-01-02T03:04:05+00:00"
+
+
+def test_pith_search_wires_source_set_assembly_debug() -> None:
+    client = PithClient()
+
+    async def fake_search(payload, _user_id):
+        query = payload["message"]
+        if "positive" in query or "negative" in query or "earlier" in query:
+            return {"activated_concepts": []}
+        return {
+            "activated_concepts": [
+                {
+                    "concept_id": "c1",
+                    "summary": "I completed the Alpha rollout on 2024-01-01.",
+                    "relevance_score": 0.9,
+                    "confidence": 0.85,
+                    "original_date": "2024-01-01T00:00:00+00:00",
+                },
+                {
+                    "concept_id": "c2",
+                    "summary": "I failed the Alpha rollout verification on 2024-01-03.",
+                    "relevance_score": 0.8,
+                    "confidence": 0.85,
+                    "original_date": "2024-01-03T00:00:00+00:00",
+                },
+            ]
+        }
+
+    client._conversation_search = fake_search  # type: ignore[method-assign]
+    result = asyncio.run(
+        client.search(
+            "What happened with the Alpha rollout?",
+            "beam-user",
+            top_k=10,
+            metadata={
+                "benchmark": "beam",
+                "question_type": "contradiction_resolution",
+                "source_set_assembly": True,
+                "answer_window": 10,
+            },
+        )
+    )
+
+    assert result["query_debug"]["strategy"] == "beam_source_set_assembly_v1"
+    assert result["query_debug"]["source_set_assembly"]["fallback_reason"] is None
+
+
+def _candidate(idx: int, variants: list[str], created_at: str = "") -> dict:
+    return {
+        "memory": f"candidate {idx}",
+        "id": f"c{idx}",
+        "score": 1.0 - (idx * 0.01),
+        "created_at": created_at,
+        "score_debug": {
+            "variant_hits": len(variants),
+            "variants": variants,
+        },
+    }
+
+
+def test_beam_source_set_rerank_promotes_variant_diversity_into_answer_window() -> None:
+    candidates = [_candidate(i, ["raw"]) for i in range(12)]
+    candidates[11] = _candidate(11, ["conflict_pair"])
+
+    reranked, debug = PithClient._beam_source_set_rerank(
+        candidates,
+        "contradiction_resolution",
+        answer_window=10,
+        return_limit=12,
+    )
+
+    assert reranked[0]["id"] == "c11"
+    assert any(item["id"] == "c11" and item["to_rank"] <= 10 for item in debug["promoted"])
+
+
+def test_beam_source_set_rerank_promotes_temporal_date_diversity() -> None:
+    candidates = [_candidate(i, ["raw"], "2024-01-01T00:00:00+00:00") for i in range(12)]
+    candidates[11] = _candidate(11, ["time_interval"], "2024-02-03T00:00:00+00:00")
+
+    reranked, debug = PithClient._beam_source_set_rerank(
+        candidates,
+        "temporal_reasoning",
+        answer_window=10,
+        return_limit=12,
+    )
+
+    top_dates = {candidate["created_at"][:10] for candidate in reranked[:10]}
+    assert "2024-02-03" in top_dates
+    assert any(item["reason"] in {"variant:time_interval", "date_diversity"} for item in debug["promoted"])
+
+
+def test_beam_source_set_rerank_preserves_candidate_set_and_size() -> None:
+    candidates = [_candidate(i, ["raw"]) for i in range(15)]
+    candidates[12] = _candidate(12, ["cross_session"])
+
+    reranked, debug = PithClient._beam_source_set_rerank(
+        candidates,
+        "multi_session_reasoning",
+        answer_window=10,
+        return_limit=15,
+    )
+
+    assert len(reranked) == len(candidates)
+    assert sorted(candidate["id"] for candidate in reranked) == sorted(
+        candidate["id"] for candidate in candidates
+    )
+    assert debug["answer_window"] == 10
+    assert debug["return_limit"] == 15
+
+
+def test_beam_source_set_rerank_ignores_source_chat_ids_by_construction() -> None:
+    signature = inspect.signature(PithClient._beam_source_set_rerank)
+    assert list(signature.parameters) == [
+        "candidates",
+        "question_type",
+        "answer_window",
+        "return_limit",
+    ]
+    assert "source_chat_ids" not in inspect.getsource(PithClient._beam_source_set_rerank)
+
+
+def test_beam_extract_query_anchors_captures_code_path_date_and_terms() -> None:
+    anchors = PithClient._beam_extract_query_anchors(
+        "Did GET /transactions use Flask-Login before 2024-04-05?"
+    )
+
+    assert "GET" in anchors["path"]
+    assert "/transactions" in anchors["path"]
+    assert "Flask-Login" in anchors["code"]
+    assert "2024-04-05" in anchors["date"]
+    assert "before" in anchors["terms"]
+
+
+def test_beam_source_context_facets_are_capped_and_deduped() -> None:
+    facets = PithClient._beam_source_context_facets(
+        "How many days passed between OpenWeather and UI wireframe?",
+        "temporal_reasoning",
+    )
+
+    assert 1 <= len(facets) <= 6
+    assert len({query.lower() for _label, query in facets}) == len(facets)
+    assert facets[0][0] == "raw"
+
+
+def test_source_set_plan_declares_question_type_relations() -> None:
+    plan = build_beam_retrieval_plan(
+        "Did alpha pass or fail?",
+        "contradiction_resolution",
+        answer_window=10,
+        facets=[("raw", "Did alpha pass or fail?")],
+    )
+
+    assert plan.required_relations == ("contradiction_pair", "earlier_later")
+    assert plan.budgets["raw"] == 10
+
+
+def test_source_set_assembly_promotes_contradiction_pair() -> None:
+    candidates = [_candidate(i, ["raw"]) for i in range(12)]
+    candidates[10] = {
+        **_candidate(10, ["target_claim"], "2024-01-01T00:00:00+00:00"),
+        "memory": "I completed the Alpha rollout on 2024-01-01.",
+    }
+    candidates[11] = {
+        **_candidate(11, ["status_contrast"], "2024-01-03T00:00:00+00:00"),
+        "memory": "I failed the Alpha rollout verification on 2024-01-03.",
+    }
+
+    reranked, debug = assemble_beam_source_set_context(
+        candidates,
+        "What happened with the Alpha rollout?",
+        "contradiction_resolution",
+        answer_window=10,
+        return_limit=12,
+    )
+
+    top_ids = {candidate["id"] for candidate in reranked[:10]}
+    assert {"c10", "c11"}.issubset(top_ids)
+    assert debug["fallback_reason"] is None
+    assert debug["bundle_summary"]["by_type"]["contradiction_pair"] >= 1
+
+
+def test_source_set_assembly_orders_temporal_bundle_after_selection() -> None:
+    candidates = [_candidate(i, ["raw"], "2024-01-05T00:00:00+00:00") for i in range(12)]
+    candidates[10] = {
+        **_candidate(10, ["date_anchors"], "2024-01-01T00:00:00+00:00"),
+        "memory": "I started the Atlas migration on 2024-01-01.",
+    }
+    candidates[11] = {
+        **_candidate(11, ["before_after"], "2024-02-01T00:00:00+00:00"),
+        "memory": "I completed the Atlas migration on 2024-02-01.",
+    }
+
+    reranked, debug = assemble_beam_source_set_context(
+        candidates,
+        "When did the Atlas migration start and complete?",
+        "temporal_reasoning",
+        answer_window=10,
+        return_limit=12,
+    )
+
+    top_ids = [candidate["id"] for candidate in reranked[:10]]
+    assert top_ids.index("c10") < top_ids.index("c11")
+    assert debug["bundle_summary"]["by_type"]["temporal_anchor_set"] >= 1
+    assert debug["coverage_summary"]["unresolved_slot_count"] == 0
+    assert debug["compiler_trace"]["selected"][0]["marginal_slots"]
+
+
+def test_source_set_assembly_passthrough_when_baseline_covers_required_slots() -> None:
+    candidates = [_candidate(i, ["raw"]) for i in range(12)]
+    candidates[0] = {
+        **_candidate(0, ["target_claim"], "2024-01-01T00:00:00+00:00"),
+        "memory": "I completed the Alpha rollout on 2024-01-01.",
+    }
+    candidates[1] = {
+        **_candidate(1, ["status_contrast"], "2024-01-03T00:00:00+00:00"),
+        "memory": "I failed the Alpha rollout verification on 2024-01-03.",
+    }
+    candidates[10] = {
+        **_candidate(10, ["target_claim"], "2024-01-05T00:00:00+00:00"),
+        "memory": "I completed another Alpha rollout follow-up on 2024-01-05.",
+    }
+    candidates[11] = {
+        **_candidate(11, ["status_contrast"], "2024-01-06T00:00:00+00:00"),
+        "memory": "I failed another Alpha rollout follow-up on 2024-01-06.",
+    }
+
+    reranked, debug = assemble_beam_source_set_context(
+        candidates,
+        "What happened with the Alpha rollout?",
+        "contradiction_resolution",
+        answer_window=2,
+        return_limit=12,
+    )
+
+    assert [candidate["id"] for candidate in reranked[:2]] == ["c0", "c1"]
+    assert debug["non_regression_guard_triggered"] is True
+    assert debug["compiler_passthru_reason"] == "COMPILER_PASSTHRU_BASELINE_COVERS_REQUIRED_SLOTS"
+    assert debug["displaced_baseline_ranks"] == []
+
+
+def test_source_set_assembly_does_not_temporal_sort_protected_baseline() -> None:
+    candidates = [_candidate(i, ["raw"]) for i in range(4)]
+    candidates[0] = {
+        **_candidate(0, ["raw"], "2024-03-28T00:00:00+00:00"),
+        "memory": "I completed the UI wireframe for my weather app on 2024-03-28.",
+    }
+    candidates[1] = {
+        **_candidate(1, ["raw"], "2024-03-15T00:00:00+00:00"),
+        "memory": "I obtained my OpenWeather API key on 2024-03-15.",
+    }
+
+    reranked, debug = assemble_beam_source_set_context(
+        candidates,
+        "How many days passed between when I obtained my OpenWeather API key and when I completed the UI wireframe?",
+        "temporal_reasoning",
+        answer_window=2,
+        return_limit=4,
+    )
+
+    assert [candidate["id"] for candidate in reranked[:2]] == ["c0", "c1"]
+    assert debug["non_regression_guard_triggered"] is True
+
+
+def test_source_set_temporal_slots_keep_start_and_complete_distinct() -> None:
+    candidates = [
+        {
+            **_candidate(0, ["date_anchors"], "2024-01-01T00:00:00+00:00"),
+            "memory": "I started the Atlas migration on 2024-01-01.",
+        },
+        {
+            **_candidate(1, ["before_after"], "2024-02-01T00:00:00+00:00"),
+            "memory": "I completed the Atlas migration on 2024-02-01.",
+        },
+    ]
+    query = "When did the Atlas migration start and complete?"
+    plan = build_beam_retrieval_plan(query, "temporal_reasoning", answer_window=2)
+    slots = build_evidence_slots(plan, extract_query_anchors(query))
+    atoms = extract_evidence_atoms(candidates, query)
+    coverage = compute_all_candidate_coverage(atoms, slots)
+
+    assert "earlier_state" in coverage[0].slot_ids
+    assert "later_state" not in coverage[0].slot_ids
+    assert "later_state" in coverage[1].slot_ids
+    assert "earlier_state" not in coverage[1].slot_ids
+
+
+def test_source_set_coverage_debug_is_instrumentation_only() -> None:
+    candidates = [_candidate(i, ["raw"]) for i in range(3)]
+
+    _reranked, debug = assemble_beam_source_set_context(
+        candidates,
+        "What is unrelated?",
+        "contradiction_resolution",
+        answer_window=2,
+        return_limit=3,
+    )
+
+    assert "coverage_plan" in debug
+    assert "coverage_summary" in debug
+    assert "compiler_trace" in debug
+    assert "category_hints" in debug
+    assert all("expected_source" not in str(slot) for slot in debug["coverage_plan"]["slots"])
+
+
+def test_source_set_assembly_marks_no_bundle_fallback() -> None:
+    candidates = [_candidate(i, ["raw"]) for i in range(5)]
+
+    _reranked, debug = assemble_beam_source_set_context(
+        candidates,
+        "What is unrelated?",
+        "contradiction_resolution",
+        answer_window=4,
+        return_limit=5,
+    )
+
+    assert debug["fallback_reason"] == "NO_BUNDLE_FORMED_FALLBACK"
+
+
+def test_source_set_assembly_differential_ignores_gold_metadata() -> None:
+    candidates = [
+        {
+            **_candidate(0, ["target_claim"], "2024-01-01T00:00:00+00:00"),
+            "memory": "I completed the Alpha rollout on 2024-01-01.",
+        },
+        {
+            **_candidate(1, ["status_contrast"], "2024-01-03T00:00:00+00:00"),
+            "memory": "I failed the Alpha rollout verification on 2024-01-03.",
+        },
+    ]
+    poisoned = [
+        {
+            **candidate,
+            "expected_source_ids": ["oracle-source"],
+            "source_ranks": [{"rank": 1}],
+            "rubric": ["oracle"],
+            "generated_answer": "oracle",
+            "judge_score": 1.0,
+        }
+        for candidate in candidates
+    ]
+
+    _clean, clean_debug = assemble_beam_source_set_context(
+        candidates,
+        "What happened with the Alpha rollout?",
+        "contradiction_resolution",
+        answer_window=2,
+        return_limit=2,
+    )
+    _poisoned, poisoned_debug = assemble_beam_source_set_context(
+        poisoned,
+        "What happened with the Alpha rollout?",
+        "contradiction_resolution",
+        answer_window=2,
+        return_limit=2,
+    )
+
+    assert clean_debug["ordered_original_ranks"] == poisoned_debug["ordered_original_ranks"]
+    assert clean_debug["bundle_summary"]["by_type"] == poisoned_debug["bundle_summary"]["by_type"]
+
+
+def test_source_set_bundle_builder_uses_serving_visible_atoms() -> None:
+    candidates = [
+        {
+            **_candidate(0, ["target_claim"], "2024-01-01T00:00:00+00:00"),
+            "memory": "I completed the Alpha rollout on 2024-01-01.",
+        },
+        {
+            **_candidate(1, ["status_contrast"], "2024-01-03T00:00:00+00:00"),
+            "memory": "I failed the Alpha rollout verification on 2024-01-03.",
+        },
+    ]
+    plan = build_beam_retrieval_plan(
+        "What happened with the Alpha rollout?",
+        "contradiction_resolution",
+        2,
+    )
+    atoms = extract_evidence_atoms(candidates, "What happened with the Alpha rollout?")
+    bundles = build_beam_source_set_bundles(candidates, atoms, plan)
+
+    assert any(bundle.bundle_type == "contradiction_pair" for bundle in bundles)
+    assert all("oracle" not in str(bundle.coverage_features) for bundle in bundles)
+
+
+def test_source_set_assembly_preserves_saved_regression_artifact_top10() -> None:
+    artifact = Path("results/beam/beam_results_20260422_123920_predict_only_candidates.json")
+    if not artifact.exists():
+        pytest.skip("local RETRIEVAL-112 replay artifact not present")
+
+    data = json.loads(artifact.read_text())
+    regression_ids = {
+        "100K_1_q13_multi_session_reasoning",
+        "100K_1_q18_temporal_reasoning",
+    }
+    evaluations = [
+        evaluation
+        for evaluation in data["evaluations"]
+        if evaluation["question_id"] in regression_ids
+    ]
+
+    assert {evaluation["question_id"] for evaluation in evaluations} == regression_ids
+    for evaluation in evaluations:
+        replayed = replay_evaluation(evaluation, answer_window=10, use_source_set_assembly=True)
+        assert replayed["before"]["complete"] is True
+        assert replayed["after"]["complete"] is True
+        assert replayed["debug"]["non_regression_guard_triggered"] is True
+
+
+def test_beam_context_candidate_features_reject_cross_topic_common_words() -> None:
+    anchors = PithClient._beam_extract_query_anchors(
+        "Did Flask-Login manage sessions in the app?"
+    )
+    unrelated = {
+        "memory": "Certainly! The weather was pleasant and dinner was easy to cook.",
+        "score": 0.9,
+        "created_at": "",
+    }
+
+    features = PithClient._beam_context_candidate_features(unrelated, anchors)
+
+    assert features["anchor_hits"] == []
+    assert features["source_like_score"] == 0.0
+
+
+def test_beam_pack_answer_window_preserves_candidates_and_promotes_context_match() -> None:
+    candidates = [_candidate(i, ["raw"]) for i in range(12)]
+    candidates[11] = {
+        "memory": "I integrated Flask-Login for session management on 2024-04-05.",
+        "id": "c11",
+        "score": 0.2,
+        "created_at": "2024-04-05T00:00:00+00:00",
+        "score_debug": {"variant_hits": 1, "variants": ["target_claim"]},
+    }
+
+    reranked, debug = PithClient._beam_pack_answer_window(
+        candidates,
+        "Have I integrated Flask-Login for session management?",
+        "contradiction_resolution",
+        answer_window=10,
+        return_limit=12,
+    )
+
+    assert len(reranked) == len(candidates)
+    assert sorted(candidate["id"] for candidate in reranked) == sorted(
+        candidate["id"] for candidate in candidates
+    )
+    assert "c11" in [candidate["id"] for candidate in reranked[:10]]
+    assert 12 in debug["ordered_original_ranks"][:10]
+
+
+def test_beam_pack_answer_window_suppresses_duplicate_saturation() -> None:
+    candidates = [
+        {
+            "memory": "The same generic weather API implementation note.",
+            "id": f"dup{i}",
+            "score": 1.0 - (i * 0.01),
+            "created_at": "2024-03-15T00:00:00+00:00",
+            "score_debug": {"variant_hits": 1, "variants": ["raw"]},
+        }
+        for i in range(12)
+    ]
+    candidates[11] = {
+        "memory": "I obtained my OpenWeather API key on 2024-03-28.",
+        "id": "unique",
+        "score": 0.1,
+        "created_at": "2024-03-28T00:00:00+00:00",
+        "score_debug": {"variant_hits": 1, "variants": ["date_anchors"]},
+    }
+
+    reranked, _debug = PithClient._beam_pack_answer_window(
+        candidates,
+        "When did I obtain my OpenWeather API key?",
+        "temporal_reasoning",
+        answer_window=10,
+        return_limit=12,
+    )
+
+    assert "unique" in [candidate["id"] for candidate in reranked[:10]]
+
+
+def test_beam_pack_answer_window_recomputes_marginal_coverage() -> None:
+    candidates = [
+        {
+            "memory": "I used Flask routes for the same account flow on 2024-03-15.",
+            "id": f"same{i}",
+            "score": 0.95 - (i * 0.01),
+            "created_at": "2024-03-15T00:00:00+00:00",
+            "score_debug": {"variant_hits": 1, "variants": ["raw"]},
+        }
+        for i in range(11)
+    ]
+    candidates.append(
+        {
+            "memory": "I later moved the account flow to Flask blueprints on 2024-04-05.",
+            "id": "later-facet",
+            "score": 0.3,
+            "created_at": "2024-04-05T00:00:00+00:00",
+            "score_debug": {"variant_hits": 1, "variants": ["earlier_later"]},
+        }
+    )
+
+    reranked, debug = PithClient._beam_pack_answer_window(
+        candidates,
+        "Did I use Flask routes before moving the account flow?",
+        "contradiction_resolution",
+        answer_window=10,
+        return_limit=12,
+    )
+
+    assert "later-facet" in [candidate["id"] for candidate in reranked[:10]]
+    assert any(item["reason"] == "marginal_context_score" for item in debug["selected_reasons"])
+
+
+def test_beam_pack_answer_window_promotes_interval_endpoint_evidence() -> None:
+    candidates = [
+        {
+            "memory": "Certainly! Generic project testing advice with days and deadlines.",
+            "id": f"distractor{i}",
+            "score": 0.95 - (i * 0.01),
+            "created_at": "2024-03-15T00:00:00+00:00",
+            "score_debug": {"variant_hits": 1, "variants": ["interval"]},
+        }
+        for i in range(12)
+    ]
+    candidates.extend(
+        [
+            {
+                "memory": "I'm planning a peer review for April 2, 2024 with an accessibility checklist.",
+                "id": "peer-endpoint",
+                "score": 0.20,
+                "created_at": "2024-03-15T00:00:00+00:00",
+                "score_debug": {"variant_hits": 1, "variants": ["date_anchors"]},
+            },
+            {
+                "memory": "I'm working on final code review and completed the final review on May 3.",
+                "id": "final-endpoint",
+                "score": 0.19,
+                "created_at": "2024-05-05T00:00:00+00:00",
+                "score_debug": {"variant_hits": 1, "variants": ["raw"]},
+            },
+        ]
+    )
+
+    reranked, debug = PithClient._beam_pack_answer_window(
+        candidates,
+        "How many days passed between when I planned the peer review and when I completed the final code review?",
+        "temporal_reasoning",
+        answer_window=10,
+        return_limit=14,
+    )
+
+    top_ids = [candidate["id"] for candidate in reranked[:10]]
+    assert "peer-endpoint" in top_ids
+    assert "final-endpoint" in top_ids
+    assert any(
+        item["reason"].startswith("endpoint_group:")
+        for item in debug["selected_reasons"]
+    )
+
+
+def test_beam_pack_answer_window_promotes_source_marker_evidence() -> None:
+    candidates = [
+        {
+            "memory": "Generic Bootstrap project note with weak evidence.",
+            "id": f"distractor{i}",
+            "score": 0.95 - (i * 0.01),
+            "created_at": "2024-03-15T00:00:00+00:00",
+            "score_debug": {"variant_hits": 1, "variants": ["raw"]},
+        }
+        for i in range(12)
+    ]
+    candidates.append(
+        {
+            "memory": (
+                "I'm trying to integrate Bootstrap form-control classes with "
+                "my custom CSS ->-> 2,7"
+            ),
+            "id": "source-marker",
+            "score": 0.30,
+            "created_at": "2024-04-10T00:00:00+00:00",
+            "score_debug": {"variant_hits": 1, "variants": ["chronology"]},
+        }
+    )
+
+    reranked, debug = PithClient._beam_pack_answer_window(
+        candidates,
+        "Can you list the order of integrating and customizing the framework?",
+        "event_ordering",
+        answer_window=10,
+        return_limit=13,
+    )
+
+    assert "source-marker" in [candidate["id"] for candidate in reranked[:10]]
+    assert any(
+        item["id"] == "source-marker" and item["reason"] == "source_marker_seed"
+        for item in debug["selected_reasons"]
+    )
+
+
+def test_beam_context_pack_ignores_gold_fields_by_construction() -> None:
+    sources = "\n".join(
+        [
+            inspect.getsource(PithClient._beam_interval_endpoint_groups),
+            inspect.getsource(PithClient._beam_observational_signals),
+            inspect.getsource(PithClient._beam_source_marker_signal),
+            inspect.getsource(PithClient._beam_source_context_facets),
+            inspect.getsource(PithClient._beam_context_candidate_features),
+            inspect.getsource(PithClient._beam_pack_answer_window),
+        ]
+    )
+
+    for forbidden in [
+        "source_chat_ids",
+        "source_diagnostics",
+        "rubric",
+        "generated_answer",
+        "judge",
+    ]:
+        assert forbidden not in sources
+
+
+def test_replay_evaluates_saved_rank_labels_after_ordering() -> None:
+    diagnostics = evaluate_saved_rank_labels(
+        [{"rank": 12}, {"rank": 3}, {"rank": None}],
+        [12, 1, 2, 3],
+        answer_window=2,
+    )
+
+    assert diagnostics == {
+        "source_hits": 1,
+        "source_total": 3,
+        "complete": False,
+        "partial": True,
+    }
+
+
+def test_replay_evaluation_uses_context_pack_debug_order() -> None:
+    evaluation = {
+        "question_id": "q",
+        "question_type": "contradiction_resolution",
+        "question": "Have I integrated Flask-Login for session management?",
+        "retrieval": {
+            "search_results": [
+                _candidate(i, ["raw"])
+                for i in range(11)
+            ]
+            + [
+                {
+                    "memory": "I integrated Flask-Login for session management on 2024-04-05.",
+                    "id": "goldish-but-non-gold-input",
+                    "score": 0.1,
+                    "created_at": "2024-04-05T00:00:00+00:00",
+                    "score_debug": {"variant_hits": 1, "variants": ["target_claim"]},
+                }
+            ]
+        },
+        "source_diagnostics": {"source_ranks": [{"rank": 12}]},
+    }
+
+    replayed = replay_evaluation(evaluation, answer_window=10)
+
+    assert replayed["before"]["source_hits"] == 0
+    assert replayed["after"]["source_hits"] == 1
+    assert 12 in replayed["debug"]["ordered_original_ranks"][:10]
+
+
+def test_replay_candidate_surface_reconstructs_pre_pack_order() -> None:
+    evaluation = {
+        "retrieval": {
+            "search_results": [
+                {"id": "post-first-original-second"},
+                {"id": "post-second-original-first"},
+                {"id": "post-third-original-third"},
+            ],
+            "query_debug": {
+                "source_context_pack": {
+                    "ordered_original_ranks": [2, 1, 3],
+                }
+            },
+        },
+        "source_diagnostics": {
+            "source_ranks": [
+                {"rank": 2, "source_key": "100K_0:1"},
+                {"rank": None, "source_key": "100K_0:missing"},
+            ],
+        },
+    }
+
+    candidates, source_ranks, replay_surface = replay_candidate_surface(evaluation)
+
+    assert replay_surface == "reconstructed_pre_pack"
+    assert [candidate["id"] for candidate in candidates] == [
+        "post-second-original-first",
+        "post-first-original-second",
+        "post-third-original-third",
+    ]
+    assert source_ranks[0]["rank"] == 1
+    assert source_ranks[1]["rank"] is None
+
+
+def test_replay_acceptance_enforces_thresholds_and_no_regression() -> None:
+    result = {
+        "summary": {
+            "before": {"hits": 23, "total": 64, "complete_questions": 5},
+            "after": {"hits": 24, "total": 64, "complete_questions": 4},
+        }
+    }
+
+    acceptance = evaluate_replay_acceptance(
+        result,
+        min_after_hits=23,
+        min_after_complete=5,
+        require_no_complete_regression=True,
+    )
+
+    assert acceptance["passed"] is False
+    assert "after_complete=4 < min_after_complete=5" in acceptance["failures"]
+    assert "complete_regression=5->4" in acceptance["failures"]
+
+
+def test_replay_acceptance_requires_predict_only_metadata_and_no_fallback() -> None:
+    result = {
+        "metadata": {"mode": "scored"},
+        "summary": {
+            "before": {"hits": 23, "total": 64, "complete_questions": 5},
+            "after": {"hits": 24, "total": 64, "complete_questions": 5},
+        },
+        "fallback_count": 1,
+    }
+
+    acceptance = evaluate_replay_acceptance(
+        result,
+        require_predict_only=True,
+        fail_on_fallback=True,
+    )
+
+    assert acceptance["passed"] is False
+    assert "metadata.mode=scored != predict_only_candidates" in acceptance["failures"]
+    assert "metadata.benchmark_protocol missing" in acceptance["failures"]
+    assert "source_set_fallback_count=1 > 0" in acceptance["failures"]
+
+
+def test_replay_evaluation_can_use_source_set_assembly() -> None:
+    evaluation = {
+        "question_id": "q1",
+        "question": "What happened with the Alpha rollout?",
+        "question_type": "contradiction_resolution",
+        "retrieval": {
+            "search_results": [
+                {
+                    **_candidate(0, ["target_claim"], "2024-01-01T00:00:00+00:00"),
+                    "memory": "I completed the Alpha rollout on 2024-01-01.",
+                },
+                {
+                    **_candidate(1, ["status_contrast"], "2024-01-03T00:00:00+00:00"),
+                    "memory": "I failed the Alpha rollout verification on 2024-01-03.",
+                },
+            ]
+        },
+        "source_diagnostics": {"source_ranks": [{"rank": 2}]},
+    }
+
+    replayed = replay_evaluation(
+        evaluation,
+        answer_window=2,
+        use_source_set_assembly=True,
+    )
+
+    assert replayed["after"]["source_hits"] == 1
+    assert replayed["debug"]["fallback_reason"] is None
+
+
+def test_replay_category_delta_classifies_source_set_failures() -> None:
+    replay_result = {
+        "questions": [
+            {
+                "question_id": "absent",
+                "after": {"source_hits": 0, "source_total": 1, "complete": False},
+            },
+            {
+                "question_id": "below50",
+                "after": {"source_hits": 0, "source_total": 1, "complete": False},
+            },
+            {
+                "question_id": "partial",
+                "after": {"source_hits": 1, "source_total": 2, "complete": False},
+            },
+        ]
+    }
+    evaluations = [
+        {
+            "question_id": "absent",
+            "source_diagnostics": {
+                "cutoffs": {"all": {"source_hits": 0, "source_total": 1}}
+            },
+        },
+        {
+            "question_id": "below50",
+            "source_diagnostics": {
+                "cutoffs": {
+                    "all": {"source_hits": 1, "source_total": 1},
+                    "top_50": {"source_hits": 0, "source_total": 1},
+                }
+            },
+        },
+        {"question_id": "partial", "source_diagnostics": {}},
+    ]
+
+    delta = summarize_replay_category_deltas(replay_result, evaluations)
+
+    assert delta["categories"]["RETRIEVAL_ABSENT_ALL_CANDIDATES"]["questions"] == 1
+    assert delta["categories"]["RANKING_RECALL_BELOW_TOP50"]["questions"] == 1
+    assert delta["categories"]["ASSEMBLER_SELECTED_PARTIAL_SOURCE_SET"][
+        "questions"
+    ] == 1
+    assert classify_source_set_replay_category(replay_result["questions"][0], evaluations[0]) == (
+        "RETRIEVAL_ABSENT_ALL_CANDIDATES"
+    )
+
+
+def test_predict_only_candidates_alias_sets_predict_only(monkeypatch) -> None:
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["run.py", "--project-name", "x", "--predict-only-candidates"],
+    )
+
+    args = parse_args()
+
+    assert args.predict_only is True
+
+
+def test_beam_source_set_assembly_arg_sets_flag(monkeypatch) -> None:
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["run.py", "--project-name", "x", "--beam-source-set-assembly"],
+    )
+
+    args = parse_args()
+
+    assert args.beam_source_set_assembly is True
+
+
+def test_source_diagnostics_classifies_ranked_below_answer_cutoff() -> None:
+    results = [
+        {"memory": "irrelevant"},
+        {"memory": "other irrelevant"},
+    ] + [{"memory": f"filler {i}"} for i in range(9)] + [
+        {"memory": "The cobalt source fact appears below the answer cutoff."}
+    ]
+
+    diagnostics = compute_source_rank_diagnostics(
+        results,
+        [
+            {
+                "source_key": "100K_0:7",
+                "source_id": "7",
+                "ref_index": 0,
+                "snippet": "the cobalt source fact appears below the answer cutoff.",
+            }
+        ],
+        answer_cutoff=10,
+    )
+
+    assert diagnostics["retrieval_root_cause"] == "RANKED_BELOW_ANSWER_CUTOFF"
+    assert diagnostics["cutoffs"]["top_10"]["source_hits"] == 0
+    assert diagnostics["cutoffs"]["all"]["source_hits"] == 1
+    assert diagnostics["source_ranks"][0]["rank"] == 12
+
+
+def test_source_diagnostics_classifies_partial_and_absent_sources() -> None:
+    partial = compute_source_rank_diagnostics(
+        [{"memory": "alpha source appears here"}],
+        [
+            {"source_key": "100K_0:1", "snippet": "alpha source appears here"},
+            {"source_key": "100K_0:2", "snippet": "missing beta source"},
+        ],
+        answer_cutoff=10,
+    )
+    absent = compute_source_rank_diagnostics(
+        [{"memory": "unrelated"}],
+        [{"source_key": "100K_0:3", "snippet": "missing gamma source"}],
+        answer_cutoff=10,
+    )
+
+    assert partial["retrieval_root_cause"] == "PARTIAL_SOURCE_SET_MISS"
+    assert absent["retrieval_root_cause"] == "SOURCE_SET_ABSENT_FROM_RETRIEVAL"
+
+
+def test_source_diagnostics_tracks_duplicate_refs_and_complete_context() -> None:
+    diagnostics = compute_source_rank_diagnostics(
+        [{"memory": "duplicate source fact"}],
+        [
+            {"source_key": "100K_0:66", "source_id": "66", "ref_index": 0, "snippet": "duplicate source fact"},
+            {"source_key": "100K_0:66", "source_id": "66", "ref_index": 1, "snippet": "duplicate source fact"},
+        ],
+        answer_cutoff=10,
+    )
+
+    assert diagnostics["source_ref_count"] == 2
+    assert diagnostics["unique_source_count"] == 1
+    assert diagnostics["duplicate_source_refs"] == 1
+    assert diagnostics["retrieval_root_cause"] == "COMPLETE_IN_ANSWER_CONTEXT"
+
+
+def test_source_diagnostics_summary_aggregates_root_causes() -> None:
+    summary = compute_source_diagnostics_summary(
+        [
+            {
+                "question_type": "temporal_reasoning",
+                "source_diagnostics": {
+                    "retrieval_root_cause": "RANKED_BELOW_ANSWER_CUTOFF",
+                    "post_score_root_cause": "RANKED_BELOW_ANSWER_CUTOFF",
+                    "cutoffs": {
+                        "top_10": {
+                            "source_hits": 0,
+                            "source_total": 1,
+                            "complete": False,
+                            "partial": False,
+                        }
+                    },
+                },
+            },
+            {
+                "question_type": "temporal_reasoning",
+                "source_diagnostics": {
+                    "retrieval_root_cause": "COMPLETE_IN_ANSWER_CONTEXT",
+                    "post_score_root_cause": "COMPLETE_IN_ANSWER_CONTEXT_FAIL",
+                    "cutoffs": {
+                        "top_10": {
+                            "source_hits": 1,
+                            "source_total": 1,
+                            "complete": True,
+                            "partial": False,
+                        }
+                    },
+                },
+            },
+        ]
+    )
+
+    assert summary["by_retrieval_root_cause"]["RANKED_BELOW_ANSWER_CUTOFF"] == 1
+    assert summary["by_post_score_root_cause"]["COMPLETE_IN_ANSWER_CONTEXT_FAIL"] == 1
+    assert summary["source_hits_by_cutoff"]["top_10"]["complete_questions"] == 1
+
+
+def test_pith_benchmark_env_gate_fails_closed_and_can_waive() -> None:
+    missing = {
+        "PITH_BENCHMARK_MODE": None,
+        "PITH_BENCHMARK_DEDUP_BYPASS": None,
+        "PITH_MAX_INSIGHTS_PER_CALL": None,
+        "PITH_DB_PATH": "/tmp/pith.db",
+    }
+    failed = audit_pith_benchmark_env(missing)
+    waived = audit_pith_benchmark_env(missing, allow_incomplete=True)
+
+    assert failed["status"] == "FAILED"
+    assert failed["acceptance_eligible"] is False
+    assert waived["status"] == "WAIVED_DIAGNOSTIC_ONLY"
+    assert waived["acceptance_eligible"] is False

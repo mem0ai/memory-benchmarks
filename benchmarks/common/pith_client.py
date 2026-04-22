@@ -1,0 +1,1080 @@
+"""Async client for running BEAM against a live Pith HTTP server.
+
+Initial spike scope:
+- Preserve the existing BEAM harness shape (`add`, `search`, async context manager)
+- Use direct HTTP with `X-API-Key`
+- Scope ingestion and retrieval by `agent_id=user_id`
+- Query via `/conversation_turn` because the public `/pith_search` contract does
+  not currently expose agent scoping
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import re
+import time
+from typing import Any
+
+import aiohttp
+from aiolimiter import AsyncLimiter
+
+from benchmarks.beam.source_set_assembly import assemble_beam_source_set_context
+
+logger = logging.getLogger(__name__)
+
+_BEAM_CONTEXT_MAX_FACETS = 6
+_BEAM_CONTEXT_STOPWORDS = frozenset(
+    {
+        "the",
+        "and",
+        "for",
+        "with",
+        "this",
+        "that",
+        "have",
+        "what",
+        "when",
+        "where",
+        "which",
+        "through",
+        "across",
+        "only",
+        "project",
+    }
+)
+_BEAM_ENDPOINT_STOPWORDS = _BEAM_CONTEXT_STOPWORDS | frozenset(
+    {
+        "based",
+        "between",
+        "completing",
+        "currently",
+        "days",
+        "does",
+        "finishing",
+        "from",
+        "have",
+        "many",
+        "onto",
+        "passed",
+        "period",
+        "tests",
+        "then",
+        "there",
+        "weeks",
+        "were",
+    }
+)
+
+
+class PithClient:
+    """Thin async client that matches the Mem0 runner contract."""
+
+    def __init__(
+        self,
+        host: str = "http://127.0.0.1:8000",
+        api_key: str | None = None,
+        rpm: int = 60,
+        max_retries: int = 3,
+        retry_delay: float = 2.0,
+    ) -> None:
+        self.host = host.rstrip("/")
+        self.api_key = api_key or ""
+        self.max_retries = max_retries
+        self.retry_delay = retry_delay
+        self.limiter = AsyncLimiter(max_rate=rpm, time_period=60)
+        self._session: aiohttp.ClientSession | None = None
+        self._session_ids: dict[str, str] = {}
+
+    async def _get_session(self) -> aiohttp.ClientSession:
+        if self._session is None or self._session.closed:
+            headers = {
+                "Content-Type": "application/json",
+                "X-API-Key": self.api_key,
+            }
+            timeout = aiohttp.ClientTimeout(total=180)
+            self._session = aiohttp.ClientSession(headers=headers, timeout=timeout)
+        return self._session
+
+    async def close(self) -> None:
+        if self._session and not self._session.closed:
+            await self._session.close()
+
+    async def __aenter__(self) -> "PithClient":
+        await self._get_session()
+        return self
+
+    async def __aexit__(self, *exc: Any) -> None:
+        await self.close()
+
+    async def _post(self, path: str, payload: dict[str, Any], timeout_s: int = 180) -> dict[str, Any]:
+        session = await self._get_session()
+        timeout = aiohttp.ClientTimeout(total=timeout_s)
+        async with self.limiter:
+            async with session.post(f"{self.host}{path}", json=payload, timeout=timeout) as resp:
+                resp.raise_for_status()
+                return await resp.json()
+
+    async def _ensure_session(self, user_id: str) -> str | None:
+        existing = self._session_ids.get(user_id)
+        if existing:
+            return existing
+
+        payload = {
+            "context_hint": f"beam_ingest_{user_id}",
+            "agent_id": user_id,
+            "platform_hint": "memory-benchmarks",
+        }
+        for attempt in range(self.max_retries):
+            try:
+                data = await self._post("/session_start", payload, timeout_s=30)
+                session = data.get("session", data) if isinstance(data, dict) else {}
+                session_id = session.get("session_id") if isinstance(session, dict) else None
+                if session_id:
+                    self._session_ids[user_id] = session_id
+                    return session_id
+                logger.warning(
+                    "SESSION_START returned no session_id for user=%s (top-level keys=%s)",
+                    user_id,
+                    sorted(list(data.keys())) if isinstance(data, dict) else type(data).__name__,
+                )
+                return None
+            except Exception as exc:
+                logger.warning(
+                    "SESSION_START attempt %d/%d failed (user=%s): %s",
+                    attempt + 1,
+                    self.max_retries,
+                    user_id,
+                    str(exc)[:200],
+                )
+                if attempt < self.max_retries - 1:
+                    await asyncio.sleep(self.retry_delay * (attempt + 1))
+        return None
+
+    @staticmethod
+    def _source_extracted_concepts(
+        messages: list[dict[str, str]],
+        observation_date: str | None = None,
+        timestamp: int | None = None,
+    ) -> list[dict[str, Any]]:
+        """Materialize each BEAM source message with benchmark-visible time metadata."""
+        concepts: list[dict[str, Any]] = []
+        for msg in messages:
+            content = (msg.get("content") or "").strip()
+            if len(content) < 30:
+                continue
+            concept: dict[str, Any] = {
+                "summary": content[:500],
+                "confidence": 0.85,
+                "knowledge_area": "conversation",
+                "concept_type": "observation",
+                "evidence": [content[:200]],
+                "signals": ["beam_source_message"],
+                "metadata": {
+                    "beam_source_message": True,
+                    "beam_role": msg.get("role", "user"),
+                },
+            }
+            if observation_date:
+                concept["original_date"] = observation_date
+                concept["metadata"]["benchmark_observation_date"] = observation_date
+            if timestamp is not None:
+                concept["metadata"]["benchmark_timestamp"] = timestamp
+            concepts.append(concept)
+        return concepts
+
+    @staticmethod
+    def _chunk_to_exchange(messages: list[dict[str, str]]) -> tuple[str, str]:
+        """Collapse a BEAM harness chunk into a single learnable exchange."""
+        user_parts: list[str] = []
+        assistant_parts: list[str] = []
+        for msg in messages:
+            role = msg.get("role", "user")
+            content = (msg.get("content") or "").strip()
+            if not content:
+                continue
+            if role == "assistant":
+                assistant_parts.append(content)
+            else:
+                user_parts.append(content)
+
+        if user_parts and assistant_parts:
+            return "\n".join(user_parts), "\n".join(assistant_parts)
+        if user_parts:
+            return "\n".join(user_parts), "I understand."
+        if assistant_parts:
+            return "[assistant-only benchmark turn]", "\n".join(assistant_parts)
+        return "[empty benchmark turn]", "I understand."
+
+    async def add(
+        self,
+        messages: list[dict[str, str]],
+        user_id: str,
+        observation_date: str | None = None,
+        timestamp: int | None = None,
+        custom_instructions: str | None = None,
+        metadata: dict | None = None,
+    ) -> dict[str, Any] | None:
+        """Add memories from a BEAM chunk via `session_learn`."""
+        session_id = await self._ensure_session(user_id)
+        if not session_id:
+            logger.error("ADD aborted: no session_id for user=%s", user_id)
+            return None
+
+        user_message, assistant_response = self._chunk_to_exchange(messages)
+        payload: dict[str, Any] = {
+            "user_message": user_message,
+            "assistant_response": assistant_response,
+            "session_id": session_id,
+            "knowledge_area": "conversation",
+            "model_id": "beam-pith-adapter",
+            "agent_id": user_id,
+        }
+        # Keep extra metadata available for future protocol expansion without
+        # changing the runner contract on day one.
+        if metadata:
+            payload["metadata"] = metadata
+        if custom_instructions:
+            payload["custom_instructions"] = custom_instructions
+        if observation_date:
+            payload["observation_date"] = observation_date
+        if timestamp is not None:
+            payload["timestamp"] = timestamp
+        if os.getenv("PITH_BEAM_SOURCE_MATERIALIZE", "true").lower() in ("true", "1"):
+            source_concepts = self._source_extracted_concepts(
+                messages,
+                observation_date=observation_date,
+                timestamp=timestamp,
+            )
+            if source_concepts:
+                payload["extracted_concepts"] = source_concepts
+
+        for attempt in range(self.max_retries):
+            try:
+                data = await self._post("/session_learn", payload)
+                concepts = data.get("concepts_created", []) if isinstance(data, dict) else []
+                results = []
+                for concept in concepts:
+                    if not isinstance(concept, dict):
+                        continue
+                    results.append(
+                        {
+                            "memory": concept.get("summary", ""),
+                            "id": concept.get("concept_id", ""),
+                            "event": "ADD",
+                        }
+                    )
+                return {"results": results}
+            except Exception as exc:
+                logger.warning(
+                    "ADD attempt %d/%d failed (user=%s): %s",
+                    attempt + 1,
+                    self.max_retries,
+                    user_id,
+                    str(exc)[:200],
+                )
+                if attempt < self.max_retries - 1:
+                    await asyncio.sleep(self.retry_delay * (attempt + 1))
+                else:
+                    logger.error("ADD failed after %d attempts for user=%s", self.max_retries, user_id)
+                    return None
+        return None
+
+    @staticmethod
+    def _beam_query_variants(query: str, metadata: dict[str, Any] | None) -> list[tuple[str, str]]:
+        """Generate a small BEAM-specific query plan for compositional rows.
+
+        The live server already has multihop, temporal, and contradiction-aware
+        retrieval logic. The adapter's job is to make those paths easier to
+        trigger for BEAM's compositional question types without touching
+        production retrieval code first.
+        """
+        clean_query = " ".join(query.split())
+        if not clean_query:
+            return [("raw", query)]
+
+        question_type = (metadata or {}).get("question_type", "")
+        variants: list[tuple[str, str]] = [("raw", clean_query)]
+
+        if question_type == "contradiction_resolution":
+            variants.extend(
+                [
+                    ("conflict_pair", f"Find contradictory or conflicting statements related to: {clean_query}"),
+                    ("earlier_later", f"Across conversations, surface both earlier and later claims for: {clean_query}"),
+                ]
+            )
+        elif question_type == "event_ordering":
+            variants.extend(
+                [
+                    ("chronology", f"Find the chronological sequence of events, updates, and milestones for: {clean_query}"),
+                    ("ordered_events", f"Across conversations, retrieve the ordered project events needed to answer: {clean_query}"),
+                ]
+            )
+        elif question_type == "multi_session_reasoning":
+            variants.extend(
+                [
+                    ("cross_session", f"Across multiple conversations, combine all related updates needed to answer: {clean_query}"),
+                    ("synthesis", f"Retrieve the dispersed supporting facts that must be synthesized for: {clean_query}"),
+                ]
+            )
+        elif question_type == "temporal_reasoning":
+            variants.extend(
+                [
+                    ("date_anchors", f"Find the dates, deadlines, start dates, and end dates relevant to: {clean_query}"),
+                    ("time_interval", f"Retrieve the temporal anchors needed to compute the interval for: {clean_query}"),
+                ]
+            )
+
+        deduped: list[tuple[str, str]] = []
+        seen: set[str] = set()
+        for label, variant in variants:
+            normalised = variant.strip().lower()
+            if not normalised or normalised in seen:
+                continue
+            seen.add(normalised)
+            deduped.append((label, variant))
+        return deduped
+
+    @staticmethod
+    def _beam_include_verbatim(metadata: dict[str, Any] | None) -> bool:
+        question_type = (metadata or {}).get("question_type", "")
+        return question_type in {
+            "contradiction_resolution",
+            "event_ordering",
+            "multi_session_reasoning",
+            "temporal_reasoning",
+        }
+
+    @staticmethod
+    def _beam_extract_query_anchors(query: str) -> dict[str, list[str]]:
+        """Extract non-gold anchors from a BEAM question."""
+        tokens = re.findall(r"[A-Za-z0-9_+#./-]+", query or "")
+        anchors: dict[str, list[str]] = {
+            "code": [],
+            "date": [],
+            "path": [],
+            "terms": [],
+        }
+        for token in tokens:
+            stripped = token.strip(".,:;!?")
+            lowered = stripped.lower()
+            if not lowered or lowered in _BEAM_CONTEXT_STOPWORDS:
+                continue
+            if re.search(
+                r"\d{4}-\d{2}-\d{2}|jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec",
+                lowered,
+            ):
+                anchors["date"].append(stripped)
+            elif "/" in stripped or stripped.startswith(("GET", "POST", "PUT", "PATCH", "DELETE")):
+                anchors["path"].append(stripped)
+            elif re.search(
+                r"[A-Z][A-Za-z0-9]+[-_][A-Za-z0-9]+|[A-Za-z]+\.[A-Za-z0-9_.]+",
+                stripped,
+            ):
+                anchors["code"].append(stripped)
+            elif len(lowered) >= 4:
+                anchors["terms"].append(lowered)
+        return {key: list(dict.fromkeys(values)) for key, values in anchors.items()}
+
+    @staticmethod
+    def _beam_interval_endpoint_groups(query: str) -> list[list[str]]:
+        """Extract non-gold endpoint term groups from interval-style questions."""
+        match = re.search(
+            r"\bbetween\s+(?:when\s+)?(.+?)\s+and\s+(?:when\s+)?(.+?)(?:\?|$)",
+            query or "",
+            flags=re.IGNORECASE,
+        )
+        if not match:
+            return []
+
+        groups: list[list[str]] = []
+        for raw_group in match.groups():
+            terms: list[str] = []
+            for token in re.findall(r"[A-Za-z0-9_+#./-]+", raw_group):
+                lowered = token.strip(".,:;!?").lower()
+                if len(lowered) >= 4 and lowered not in _BEAM_ENDPOINT_STOPWORDS:
+                    terms.append(lowered)
+            if terms:
+                groups.append(list(dict.fromkeys(terms)))
+        return groups
+
+    @staticmethod
+    def _beam_source_context_facets(query: str, question_type: str) -> list[tuple[str, str]]:
+        """Create capped, non-gold facet queries for BEAM context packing."""
+        clean_query = " ".join((query or "").split())
+        if not clean_query:
+            return [("raw", query)]
+        anchors = PithClient._beam_extract_query_anchors(clean_query)
+        anchor_text = " ".join(
+            (anchors["code"] + anchors["path"] + anchors["date"] + anchors["terms"])[:8]
+        )
+        target = anchor_text or clean_query
+        facets: list[tuple[str, str]] = [("raw", clean_query)]
+        if question_type == "contradiction_resolution":
+            facets.extend(
+                [
+                    ("target_claim", f"Find direct evidence about {target}"),
+                    ("status_contrast", f"Find positive and negative claims about {target}"),
+                    ("earlier_later", f"Find earlier and later statements about {target}"),
+                ]
+            )
+        elif question_type == "multi_session_reasoning":
+            facets.extend(
+                [
+                    ("anchor_facts", f"Find separate facts about {target}"),
+                    ("cross_session", f"Across sessions, retrieve updates for {target}"),
+                    ("synthesis", f"Find dispersed supporting details for {clean_query}"),
+                ]
+            )
+        elif question_type == "temporal_reasoning":
+            facets.extend(
+                [
+                    ("date_anchors", f"Find date and time anchors for {target}"),
+                    ("before_after", f"Find before and after events for {target}"),
+                    ("interval", f"Find interval endpoints for {clean_query}"),
+                ]
+            )
+        elif question_type == "event_ordering":
+            facets.extend(
+                [
+                    ("chronology", f"Find chronological milestones for {target}"),
+                    ("development_events", f"Find app development events for {target}"),
+                    ("deployment_events", f"Find deployment or release events for {target}"),
+                ]
+            )
+        else:
+            return PithClient._beam_query_variants(query, {"question_type": question_type})
+
+        deduped: list[tuple[str, str]] = []
+        seen: set[str] = set()
+        for label, facet in facets:
+            normalised = facet.strip().lower()
+            if not normalised or normalised in seen:
+                continue
+            seen.add(normalised)
+            deduped.append((label, facet))
+        return deduped[:_BEAM_CONTEXT_MAX_FACETS]
+
+    @staticmethod
+    def _beam_observational_signals(memory: str) -> tuple[bool, bool]:
+        """Detect source-like first-person evidence without benchmark labels."""
+        lowered = memory.lower().lstrip()
+        first_person = bool(
+            re.search(
+                r"\b(i'm|i am|i've|i need|i want|i planned|i plan|i completed|"
+                r"i obtained|i scheduled|i'm trying|i'm working)\b",
+                lowered,
+            )
+        )
+        assistant_template = lowered.startswith(
+            (
+                "absolutely",
+                "by following",
+                "certainly!",
+                "it sounds like",
+                "sure,",
+                "that's great",
+                "these parameters",
+                "yes,",
+            )
+        )
+        return first_person, assistant_template
+
+    @staticmethod
+    def _beam_source_marker_signal(memory: str) -> bool:
+        """Detect serving-visible source materialization markers."""
+        lowered = memory.lower()
+        return "->->" in lowered or "[observed:" in lowered or "time anchor" in lowered
+
+    @staticmethod
+    def _beam_context_candidate_features(
+        candidate: dict[str, Any],
+        query_anchors: dict[str, list[str]],
+    ) -> dict[str, Any]:
+        """Compute non-gold features used by the benchmark context packer."""
+        memory = str(candidate.get("memory", "") or "")
+        lowered = memory.lower()
+        anchor_values = (
+            query_anchors.get("code", [])
+            + query_anchors.get("path", [])
+            + query_anchors.get("date", [])
+            + query_anchors.get("terms", [])
+        )
+        anchor_hits = [anchor for anchor in anchor_values if anchor.lower() in lowered]
+        query_terms = {term.lower() for term in query_anchors.get("terms", [])}
+        memory_terms = {
+            term
+            for term in re.findall(r"[a-z0-9_+#./-]+", lowered)
+            if len(term) >= 4 and term not in _BEAM_CONTEXT_STOPWORDS
+        }
+        overlap = len(query_terms & memory_terms) / max(1, len(query_terms))
+        has_date = bool(candidate.get("created_at")) or bool(
+            re.search(r"\b\d{4}-\d{2}-\d{2}\b", memory)
+        )
+        has_task_language = False
+        if anchor_hits:
+            anchor_pattern = "|".join(re.escape(anchor.lower()) for anchor in anchor_hits[:5])
+            has_task_language = bool(
+                re.search(rf"\b(i|i'm|we|my)\b.{{0,80}}({anchor_pattern})", lowered)
+            )
+
+        source_like = 0.0
+        if anchor_hits:
+            source_like += 0.25
+        if has_date:
+            source_like += 0.20
+        if has_task_language:
+            source_like += 0.20
+        if 60 <= len(memory) <= 800:
+            source_like += 0.15
+        if memory.startswith(("Certainly!", "Absolutely!", "Sure,")) and not anchor_hits:
+            source_like -= 0.25
+        first_person, assistant_template = PithClient._beam_observational_signals(memory)
+        source_marker = PithClient._beam_source_marker_signal(memory)
+        if source_marker:
+            source_like += 0.15
+
+        return {
+            "anchor_hits": anchor_hits,
+            "query_token_overlap": overlap,
+            "date_key": str(candidate.get("created_at", "") or "")[:10],
+            "near_duplicate_key": re.sub(r"\s+", " ", lowered)[:160],
+            "source_like_score": max(0.0, min(1.0, source_like)),
+            "first_person_source": first_person,
+            "assistant_template_source": assistant_template,
+            "source_marker_source": source_marker,
+        }
+
+    @staticmethod
+    def _beam_pack_answer_window(
+        candidates: list[dict[str, Any]],
+        query: str,
+        question_type: str,
+        answer_window: int,
+        return_limit: int,
+    ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        """Pack the scored answer window with source-grounded non-gold signals."""
+        started = time.perf_counter()
+        if not candidates:
+            return [], {
+                "enabled": True,
+                "question_type": question_type,
+                "candidate_count": 0,
+                "answer_window": 0,
+                "return_limit": 0,
+                "selected_count": 0,
+                "facet_count": None,
+                "selected_reasons": [],
+                "ordered_original_ranks": [],
+                "elapsed_ms": 0.0,
+            }
+
+        answer_window = max(1, min(answer_window, len(candidates)))
+        return_limit = max(answer_window, min(return_limit, len(candidates)))
+        anchors = PithClient._beam_extract_query_anchors(query)
+        features = [
+            PithClient._beam_context_candidate_features(candidate, anchors)
+            for candidate in candidates
+        ]
+        endpoint_groups = (
+            PithClient._beam_interval_endpoint_groups(query)
+            if question_type in {"multi_session_reasoning", "temporal_reasoning"}
+            else []
+        )
+        selected: list[int] = []
+        selected_set: set[int] = set()
+        blocked_set: set[int] = set()
+        duplicate_keys: set[str] = set()
+        seen_dates: set[str] = set()
+        seen_facets: set[str] = set()
+        seen_anchor_clusters: set[str] = set()
+        reasons: dict[int, str] = {}
+
+        def anchor_cluster(index: int) -> str:
+            feature = features[index]
+            anchor_hits = feature["anchor_hits"]
+            if anchor_hits:
+                return "|".join(sorted(anchor.lower() for anchor in anchor_hits[:3]))
+            if feature["date_key"]:
+                return f"date:{feature['date_key']}"
+            return f"rank:{index // 5}"
+
+        def candidate_value(index: int) -> float:
+            candidate = candidates[index]
+            feature = features[index]
+            score = float(candidate.get("score", 0.0) or 0.0)
+            variants = set(candidate.get("score_debug", {}).get("variants", []))
+            novelty = 0.0
+            if feature["date_key"] and feature["date_key"] not in seen_dates:
+                novelty += 0.16
+            if variants - seen_facets:
+                novelty += 0.12
+            if anchor_cluster(index) not in seen_anchor_clusters:
+                novelty += 0.18
+            rank_prior = max(0.0, 1.0 - (index / max(1, min(len(candidates), 80)))) * 0.12
+            memory = str(candidate.get("memory", "") or "").lower()
+            endpoint_bonus = 0.0
+            for group in endpoint_groups:
+                endpoint_hits = [term for term in group if term in memory]
+                if endpoint_hits:
+                    endpoint_bonus = max(endpoint_bonus, min(0.32, 0.08 * len(endpoint_hits)))
+            observational_bonus = 0.25 if feature["first_person_source"] else 0.0
+            source_marker_bonus = 0.28 if feature["source_marker_source"] else 0.0
+            template_penalty = (
+                0.34
+                if feature["assistant_template_source"] and not feature["source_marker_source"]
+                else 0.0
+            )
+            return (
+                0.90 * score
+                + 0.50 * float(feature["query_token_overlap"])
+                + 0.30 * float(feature["source_like_score"])
+                + 0.20 * min(1.0, len(feature["anchor_hits"]) / 3)
+                + novelty
+                + rank_prior
+                + endpoint_bonus
+                + observational_bonus
+                + source_marker_bonus
+                - template_penalty
+            )
+
+        def endpoint_seed_value(index: int, group: list[str]) -> float:
+            candidate = candidates[index]
+            feature = features[index]
+            memory = str(candidate.get("memory", "") or "").lower()
+            endpoint_hits = [term for term in group if term in memory]
+            if not endpoint_hits:
+                return -1.0
+            bridge_count = sum(
+                1
+                for other_group in endpoint_groups
+                if other_group is not group and any(term in memory for term in other_group)
+            )
+            return (
+                len(endpoint_hits) / max(1, len(group))
+                + 0.12 * float(feature["source_like_score"])
+                + (0.18 if feature["first_person_source"] else 0.0)
+                + (0.25 if feature["source_marker_source"] else 0.0)
+                - (
+                    0.18
+                    if feature["assistant_template_source"] and not feature["source_marker_source"]
+                    else 0.0
+                )
+                + 0.02 * float(candidate.get("score", 0.0) or 0.0)
+                + 0.06 * bridge_count
+                + 0.05 * min(1.0, index / 30)
+            )
+
+        def add_candidate(index: int, reason: str, allow_duplicate: bool = False) -> bool:
+            if index in selected_set or index in blocked_set or len(selected) >= answer_window:
+                return False
+            duplicate_key = features[index]["near_duplicate_key"]
+            if (
+                not allow_duplicate
+                and duplicate_key in duplicate_keys
+                and len(selected) < max(1, answer_window - 2)
+            ):
+                blocked_set.add(index)
+                return False
+            selected.append(index)
+            selected_set.add(index)
+            duplicate_keys.add(duplicate_key)
+            if features[index]["date_key"]:
+                seen_dates.add(features[index]["date_key"])
+            seen_facets.update(candidates[index].get("score_debug", {}).get("variants", []))
+            seen_anchor_clusters.add(anchor_cluster(index))
+            reasons[index] = reason
+            return True
+
+        marker_cap = 3 if question_type == "event_ordering" else 2
+        marker_ranked = sorted(
+            [
+                (candidate_value(index), index)
+                for index, feature in enumerate(features)
+                if feature["source_marker_source"]
+            ],
+            reverse=True,
+        )
+        for value, index in marker_ranked[:marker_cap]:
+            if value < 0.90:
+                continue
+            add_candidate(index, "source_marker_seed", allow_duplicate=True)
+
+        seeded_count = 0
+        for group_index, group in enumerate(endpoint_groups):
+            ranked_group = sorted(
+                [
+                    (endpoint_seed_value(index, group), index)
+                    for index in range(len(candidates))
+                ],
+                reverse=True,
+            )
+            for value, index in ranked_group[:3]:
+                if value < 0:
+                    continue
+                if add_candidate(index, f"endpoint_group:{group_index}", allow_duplicate=True):
+                    seeded_count += 1
+                if seeded_count >= 6:
+                    break
+            if seeded_count >= 6:
+                break
+
+        while len(selected) < answer_window:
+            remaining = [
+                index
+                for index in range(len(candidates))
+                if index not in selected_set and index not in blocked_set
+            ]
+            if not remaining:
+                break
+            best_index = max(remaining, key=candidate_value)
+            add_candidate(best_index, "marginal_context_score")
+        for index in range(len(candidates)):
+            add_candidate(index, "score_order_fill")
+            if len(selected) >= answer_window:
+                break
+
+        ordered_indexes = selected + [index for index in range(len(candidates)) if index not in selected_set]
+        reranked = [candidates[index] for index in ordered_indexes[:return_limit]]
+        selected_reasons = [
+            {
+                "id": candidates[index].get("id", ""),
+                "from_rank": index + 1,
+                "to_rank": new_index + 1,
+                "reason": reasons.get(index, ""),
+                "anchor_hits": features[index]["anchor_hits"][:5],
+                "date_key": features[index]["date_key"],
+                "variants": sorted(candidates[index].get("score_debug", {}).get("variants", [])),
+            }
+            for new_index, index in enumerate(selected)
+        ]
+        debug = {
+            "enabled": True,
+            "question_type": question_type,
+            "candidate_count": len(candidates),
+            "answer_window": answer_window,
+            "return_limit": return_limit,
+            "selected_count": len(selected),
+            "facet_count": None,
+            "selected_reasons": selected_reasons,
+            "ordered_original_ranks": [index + 1 for index in ordered_indexes[:return_limit]],
+            "elapsed_ms": round((time.perf_counter() - started) * 1000, 3),
+        }
+        return reranked, debug
+
+    @staticmethod
+    def _beam_source_set_rerank(
+        candidates: list[dict[str, Any]],
+        question_type: str,
+        answer_window: int,
+        return_limit: int,
+    ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        """Promote diverse BEAM evidence into the scored answer window.
+
+        This helper is intentionally not passed benchmark metadata. In particular,
+        source ids, expected snippets, source ranks, rubrics, answers, and judge
+        results are forbidden inputs to scored reranking.
+        """
+        started = time.perf_counter()
+        if not candidates:
+            return [], {
+                "enabled": True,
+                "question_type": question_type,
+                "candidate_count": 0,
+                "answer_window": 0,
+                "return_limit": 0,
+                "selected_count": 0,
+                "promoted": [],
+                "elapsed_ms": 0.0,
+            }
+
+        answer_window = max(1, min(answer_window, len(candidates)))
+        return_limit = max(answer_window, min(return_limit, len(candidates)))
+        preferred_variants = {
+            "contradiction_resolution": ["conflict_pair", "earlier_later"],
+            "event_ordering": ["chronology", "ordered_events"],
+            "multi_session_reasoning": ["cross_session", "synthesis"],
+            "temporal_reasoning": ["date_anchors", "time_interval"],
+        }.get(question_type, [])
+
+        selected_indexes: list[int] = []
+        selected_set: set[int] = set()
+        reasons: dict[int, str] = {}
+
+        def candidate_variants(candidate: dict[str, Any]) -> set[str]:
+            variants = candidate.get("score_debug", {}).get("variants", [])
+            return {str(variant) for variant in variants}
+
+        def add_candidate(index: int, reason: str) -> None:
+            if index in selected_set or len(selected_indexes) >= answer_window:
+                return
+            selected_indexes.append(index)
+            selected_set.add(index)
+            reasons[index] = reason
+
+        for variant in preferred_variants:
+            for index, candidate in enumerate(candidates):
+                if variant in candidate_variants(candidate):
+                    add_candidate(index, f"variant:{variant}")
+                    break
+
+        if question_type in {"temporal_reasoning", "event_ordering"}:
+            seen_dates = {
+                str(candidates[index].get("created_at", ""))[:10]
+                for index in selected_indexes
+                if candidates[index].get("created_at")
+            }
+            for index, candidate in enumerate(candidates):
+                created_at = str(candidate.get("created_at", ""))
+                date_key = created_at[:10] if created_at else ""
+                if date_key and date_key not in seen_dates:
+                    add_candidate(index, "date_diversity")
+                    seen_dates.add(date_key)
+                if len(selected_indexes) >= answer_window:
+                    break
+
+        for index in range(len(candidates)):
+            add_candidate(index, "score_order")
+            if len(selected_indexes) >= answer_window:
+                break
+
+        reranked_indexes = selected_indexes + [
+            index for index in range(len(candidates)) if index not in selected_set
+        ]
+        reranked = [candidates[index] for index in reranked_indexes[:return_limit]]
+        promoted = []
+        for new_index, original_index in enumerate(reranked_indexes[:answer_window]):
+            if original_index >= answer_window:
+                candidate = candidates[original_index]
+                promoted.append(
+                    {
+                        "id": candidate.get("id", ""),
+                        "from_rank": original_index + 1,
+                        "to_rank": new_index + 1,
+                        "reason": reasons.get(original_index, "unknown"),
+                        "variants": sorted(candidate_variants(candidate)),
+                    }
+                )
+
+        debug = {
+            "enabled": True,
+            "question_type": question_type,
+            "candidate_count": len(candidates),
+            "answer_window": answer_window,
+            "return_limit": return_limit,
+            "selected_count": len(selected_indexes),
+            "promoted": promoted,
+            "elapsed_ms": round((time.perf_counter() - started) * 1000, 3),
+        }
+        return reranked, debug
+
+    async def _conversation_search(
+        self,
+        payload: dict[str, Any],
+        user_id: str,
+    ) -> dict[str, Any] | None:
+        for attempt in range(self.max_retries):
+            try:
+                data = await self._post("/conversation_turn", payload)
+                return data if isinstance(data, dict) else {}
+            except Exception as exc:
+                logger.warning(
+                    "SEARCH attempt %d/%d failed (user=%s): %s",
+                    attempt + 1,
+                    self.max_retries,
+                    user_id,
+                    str(exc)[:200],
+                )
+                if attempt < self.max_retries - 1:
+                    await asyncio.sleep(self.retry_delay * (attempt + 1))
+                else:
+                    logger.error("SEARCH failed after %d attempts for user=%s", self.max_retries, user_id)
+        return None
+
+    async def search(
+        self,
+        query: str,
+        user_id: str,
+        top_k: int = 200,
+        rerank: bool = False,
+        score_debug: bool = False,
+        metadata: dict | None = None,
+    ) -> dict[str, Any]:
+        """Search scoped Pith concepts through `conversation_turn`."""
+        question_type = (metadata or {}).get("question_type", "unknown")
+        source_set_assembly = bool((metadata or {}).get("source_set_assembly"))
+        source_context_pack = bool((metadata or {}).get("source_context_pack"))
+        if (source_context_pack or source_set_assembly) and (metadata or {}).get("benchmark") == "beam":
+            variants = self._beam_source_context_facets(query, question_type)
+        else:
+            variants = self._beam_query_variants(query, metadata)
+        include_verbatim = self._beam_include_verbatim(metadata)
+        per_variant_top_k = max(12, min(top_k, 40))
+
+        aggregated: dict[str, dict[str, Any]] = {}
+        variant_debug: list[dict[str, Any]] = []
+
+        for label, variant_query in variants:
+            payload = {
+                "message": variant_query,
+                "max_concepts": per_variant_top_k,
+                "agent_id": user_id,
+                "scope": "agent",
+                "include_verbatim": include_verbatim,
+                "model_id": "beam-pith-adapter",
+                "platform_hint": "memory-benchmarks",
+            }
+            data = await self._conversation_search(payload, user_id)
+            concepts = data.get("activated_concepts", []) if isinstance(data, dict) else []
+            variant_debug.append(
+                {
+                    "label": label,
+                    "query": variant_query,
+                    "result_count": len(concepts),
+                }
+            )
+
+            for c in concepts:
+                if not isinstance(c, dict):
+                    continue
+                concept_id = c.get("concept_id") or f"{label}:{c.get('summary', '')[:80]}"
+                entry = aggregated.get(concept_id)
+                relevance = float(c.get("relevance_score", 0.0) or 0.0)
+                metadata_obj = c.get("metadata") if isinstance(c.get("metadata"), dict) else {}
+                data_obj = c.get("data") if isinstance(c.get("data"), dict) else {}
+                data_metadata = (
+                    data_obj.get("metadata") if isinstance(data_obj.get("metadata"), dict) else {}
+                )
+                source_created_at = (
+                    c.get("original_date")
+                    or metadata_obj.get("benchmark_observation_date")
+                    or data_obj.get("original_date")
+                    or data_obj.get("benchmark_observation_date")
+                    or data_metadata.get("benchmark_observation_date")
+                    or c.get("valid_from")
+                    or c.get("created_at", "")
+                )
+
+                if entry is None:
+                    entry = {
+                        "memory": c.get("summary", ""),
+                        "score": relevance,
+                        "id": c.get("concept_id", ""),
+                        "created_at": source_created_at,
+                        "_variant_labels": {label},
+                        "_max_confidence": float(c.get("confidence", 0.0) or 0.0),
+                    }
+                    aggregated[concept_id] = entry
+                else:
+                    entry["score"] = max(float(entry.get("score", 0.0) or 0.0), relevance)
+                    entry["_variant_labels"].add(label)
+                    entry["_max_confidence"] = max(
+                        float(entry.get("_max_confidence", 0.0) or 0.0),
+                        float(c.get("confidence", 0.0) or 0.0),
+                    )
+                    if not entry.get("memory") and c.get("summary"):
+                        entry["memory"] = c.get("summary", "")
+                    if not entry.get("created_at") and source_created_at:
+                        entry["created_at"] = source_created_at
+
+        normalised: list[dict[str, Any]] = []
+        for entry in aggregated.values():
+            variant_hits = len(entry["_variant_labels"])
+            base_score = float(entry.get("score", 0.0) or 0.0)
+            final_score = min(1.0, base_score + (0.03 * max(0, variant_hits - 1)))
+            normalised.append(
+                {
+                    "memory": entry.get("memory", ""),
+                    "score": final_score,
+                    "id": entry.get("id", ""),
+                    "created_at": entry.get("created_at", ""),
+                    "score_debug": {
+                        "combined_score": final_score,
+                        "base_score": base_score,
+                        "confidence": entry.get("_max_confidence", 0.0),
+                        "variant_hits": variant_hits,
+                        "variants": sorted(entry["_variant_labels"]),
+                    },
+                }
+            )
+
+        normalised.sort(key=lambda x: x.get("score", 0), reverse=True)
+        source_set_rerank_debug: dict[str, Any] | None = None
+        source_context_pack_debug: dict[str, Any] | None = None
+        source_set_assembly_debug: dict[str, Any] | None = None
+        if source_set_assembly and (metadata or {}).get("benchmark") == "beam" and include_verbatim:
+            answer_window = int((metadata or {}).get("answer_window") or 10)
+            normalised, source_set_assembly_debug = assemble_beam_source_set_context(
+                normalised,
+                query,
+                question_type,
+                answer_window,
+                max(top_k, 24),
+                facets=variants,
+            )
+            if source_set_assembly_debug.get("fallback_reason") == "NO_BUNDLE_FORMED_FALLBACK":
+                fallback_normalised, fallback_debug = self._beam_pack_answer_window(
+                    normalised,
+                    query,
+                    question_type,
+                    answer_window,
+                    max(top_k, 24),
+                )
+                normalised = fallback_normalised
+                source_set_assembly_debug["fallback_packer_debug"] = fallback_debug
+                source_set_assembly_debug["ordered_original_ranks"] = fallback_debug.get(
+                    "ordered_original_ranks", []
+                )
+                source_set_assembly_debug["selected_reasons"] = fallback_debug.get(
+                    "selected_reasons", []
+                )
+        elif source_context_pack and (metadata or {}).get("benchmark") == "beam" and include_verbatim:
+            answer_window = int((metadata or {}).get("answer_window") or 10)
+            normalised, source_context_pack_debug = self._beam_pack_answer_window(
+                normalised,
+                query,
+                question_type,
+                answer_window,
+                max(top_k, 24),
+            )
+            source_context_pack_debug["facet_count"] = len(variants)
+        elif rerank and (metadata or {}).get("benchmark") == "beam" and include_verbatim:
+            answer_window = int((metadata or {}).get("answer_window") or 10)
+            normalised, source_set_rerank_debug = self._beam_source_set_rerank(
+                normalised,
+                question_type,
+                answer_window,
+                max(top_k, 24),
+            )
+        if score_debug:
+            logger.info(
+                "BEAM_PITH_SEARCH question_type=%s variants=%d include_verbatim=%s top_results=%d",
+                question_type,
+                len(variants),
+                include_verbatim,
+                len(normalised),
+            )
+        query_debug = {
+            "strategy": (
+                "beam_source_set_assembly_v1"
+                if source_set_assembly
+                else "beam_source_context_pack_v1"
+                if source_context_pack
+                else "beam_multi_query_v1"
+            ),
+            "question_type": question_type,
+            "include_verbatim": include_verbatim,
+            "per_variant_top_k": per_variant_top_k,
+            "variants": variant_debug,
+        }
+        if source_set_assembly_debug is not None:
+            query_debug["source_set_assembly"] = source_set_assembly_debug
+        if source_context_pack_debug is not None:
+            query_debug["source_context_pack"] = source_context_pack_debug
+        if source_set_rerank_debug is not None:
+            query_debug["source_set_rerank"] = source_set_rerank_debug
+        return {
+            "results": normalised[: max(top_k, 24)],
+            "query_debug": query_debug,
+        }

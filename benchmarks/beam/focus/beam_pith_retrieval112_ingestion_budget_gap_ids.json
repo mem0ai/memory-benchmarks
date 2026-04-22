@@ -1,0 +1,22 @@
+[
+  "100K_0_q3_contradiction_resolution",
+  "100K_0_q5_event_ordering",
+  "100K_0_q12_multi_session_reasoning",
+  "100K_0_q13_multi_session_reasoning",
+  "100K_0_q18_temporal_reasoning",
+  "100K_0_q19_temporal_reasoning",
+  "100K_1_q2_contradiction_resolution",
+  "100K_1_q3_contradiction_resolution",
+  "100K_1_q12_multi_session_reasoning",
+  "100K_1_q13_multi_session_reasoning",
+  "100K_1_q18_temporal_reasoning",
+  "100K_1_q19_temporal_reasoning",
+  "100K_2_q2_contradiction_resolution",
+  "100K_2_q3_contradiction_resolution",
+  "100K_2_q4_event_ordering",
+  "100K_2_q5_event_ordering",
+  "100K_2_q12_multi_session_reasoning",
+  "100K_2_q13_multi_session_reasoning",
+  "100K_2_q18_temporal_reasoning",
+  "100K_2_q19_temporal_reasoning"
+]

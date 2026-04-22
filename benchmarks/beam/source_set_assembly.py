@@ -1,0 +1,975 @@
+"""BEAM source-set assembly utilities.
+
+This module is benchmark-adapter scoped. It uses only serving-visible candidate
+text and metadata; expected source ids, source ranks, rubrics, generated answers,
+and judge output are intentionally absent from the public function signatures.
+"""
+
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass
+import re
+import time
+from typing import Any
+
+MAX_GROUPING_CANDIDATES = 80
+SOURCE_SET_P95_TARGET_MS = 75.0
+BASELINE_PASSTHRU_REASON = "COMPILER_PASSTHRU_BASELINE_COVERS_REQUIRED_SLOTS"
+
+_STOPWORDS = frozenset(
+    {
+        "about",
+        "after",
+        "also",
+        "and",
+        "before",
+        "between",
+        "does",
+        "from",
+        "have",
+        "into",
+        "only",
+        "project",
+        "that",
+        "the",
+        "then",
+        "this",
+        "what",
+        "when",
+        "where",
+        "which",
+        "with",
+    }
+)
+
+_POSITIVE_MARKERS = frozenset(
+    {
+        "approved",
+        "complete",
+        "completed",
+        "done",
+        "fixed",
+        "landed",
+        "pass",
+        "passed",
+        "resolved",
+        "shipped",
+        "unblocked",
+    }
+)
+_NEGATIVE_MARKERS = frozenset(
+    {
+        "absent",
+        "blocked",
+        "broken",
+        "fail",
+        "failed",
+        "failing",
+        "missing",
+        "never",
+        "not",
+        "regressed",
+        "rejected",
+        "stalled",
+    }
+)
+_EARLIER_STATE_ANCHORS = frozenset(
+    {"begin", "began", "first", "initial", "start", "started", "starting"}
+)
+_LATER_STATE_ANCHORS = frozenset(
+    {"complete", "completed", "done", "end", "ended", "finish", "finished", "later"}
+)
+
+
+@dataclass(frozen=True)
+class BeamRetrievalPlan:
+    question_type: str
+    answer_window: int
+    facets: tuple[tuple[str, str], ...]
+    budgets: dict[str, int]
+    required_relations: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class BeamEvidenceAtom:
+    candidate_id: str
+    candidate_index: int
+    dates: tuple[str, ...]
+    entities: tuple[str, ...]
+    anchors: tuple[str, ...]
+    variant_labels: tuple[str, ...]
+    source_like_score: float
+    relation_markers: tuple[str, ...]
+    score: float
+
+
+@dataclass(frozen=True)
+class BeamSourceSetBundle:
+    bundle_id: str
+    bundle_type: str
+    candidate_indexes: tuple[int, ...]
+    score: float
+    coverage_features: dict[str, Any]
+    failure_flags: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class BeamEvidenceSlot:
+    slot_id: str
+    slot_type: str
+    required: bool
+    anchors: tuple[str, ...] = ()
+    relation_markers: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class BeamCandidateCoverage:
+    candidate_index: int
+    slot_ids: tuple[str, ...]
+    coverage_score: float
+    evidence_features: dict[str, Any]
+    non_match_reasons: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class BeamCompilerTrace:
+    selected: tuple[dict[str, Any], ...]
+    dropped: tuple[dict[str, Any], ...]
+    unresolved_slots: tuple[str, ...]
+    category_hints: tuple[str, ...]
+
+
+def extract_query_anchors(query: str) -> tuple[str, ...]:
+    """Extract stable, non-gold query anchors."""
+    anchors: list[str] = []
+    for token in re.findall(r"[A-Za-z0-9_+#./:-]+", query or ""):
+        stripped = token.strip(".,:;!?")
+        lowered = stripped.lower()
+        if len(lowered) < 4 or lowered in _STOPWORDS:
+            continue
+        anchors.append(stripped)
+    return tuple(dict.fromkeys(anchors))
+
+
+def build_beam_retrieval_plan(
+    query: str,
+    question_type: str,
+    answer_window: int,
+    facets: list[tuple[str, str]] | tuple[tuple[str, str], ...] | None = None,
+) -> BeamRetrievalPlan:
+    """Build a question-type-specific source-set plan."""
+    relation_map = {
+        "contradiction_resolution": ("contradiction_pair", "earlier_later"),
+        "event_ordering": ("ordered_event_chain", "date_diversity"),
+        "multi_session_reasoning": ("cross_session_bridge", "entity_continuity"),
+        "temporal_reasoning": ("temporal_anchor_set", "date_diversity"),
+    }
+    facet_tuple = tuple(facets or (("raw", " ".join((query or "").split())),))
+    budgets = {label: max(2, min(12, answer_window)) for label, _text in facet_tuple}
+    return BeamRetrievalPlan(
+        question_type=question_type,
+        answer_window=max(1, answer_window),
+        facets=facet_tuple,
+        budgets=budgets,
+        required_relations=relation_map.get(question_type, ("source_evidence",)),
+    )
+
+
+def build_evidence_slots(
+    plan: BeamRetrievalPlan,
+    query_anchors: tuple[str, ...],
+) -> tuple[BeamEvidenceSlot, ...]:
+    """Build serving-visible evidence slots for the question type."""
+    if plan.question_type == "contradiction_resolution":
+        return (
+            BeamEvidenceSlot("target_claim", "claim", True, query_anchors, ("positive",)),
+            BeamEvidenceSlot("counterclaim", "claim", True, query_anchors, ("negative",)),
+            BeamEvidenceSlot("resolution_context", "support", False, query_anchors),
+        )
+    if plan.question_type == "event_ordering":
+        return (
+            BeamEvidenceSlot("event_chain_start", "event", True, query_anchors),
+            BeamEvidenceSlot("event_chain_middle", "event", False, query_anchors),
+            BeamEvidenceSlot("event_chain_end", "event", True, query_anchors),
+            BeamEvidenceSlot("temporal_anchor", "date", True, query_anchors),
+        )
+    if plan.question_type == "multi_session_reasoning":
+        return (
+            BeamEvidenceSlot("primary_fact", "fact", True, query_anchors),
+            BeamEvidenceSlot("bridge_fact", "bridge", True, query_anchors),
+            BeamEvidenceSlot("supporting_fact", "support", False, query_anchors),
+            BeamEvidenceSlot("session_diversity", "diversity", False, query_anchors),
+        )
+    if plan.question_type == "temporal_reasoning":
+        return (
+            BeamEvidenceSlot("earlier_state", "state", True, query_anchors),
+            BeamEvidenceSlot("later_state", "state", True, query_anchors),
+            BeamEvidenceSlot("date_anchor", "date", True, query_anchors),
+        )
+    return (
+        BeamEvidenceSlot("source_evidence", "support", True, query_anchors),
+    )
+
+
+def _non_raw_variants(atom: BeamEvidenceAtom) -> set[str]:
+    return {variant for variant in atom.variant_labels if variant != "raw"}
+
+
+def _slot_support(atom: BeamEvidenceAtom) -> bool:
+    return bool(atom.anchors or _non_raw_variants(atom) or "source_marker" in atom.relation_markers)
+
+
+def _anchor_matches(atom: BeamEvidenceAtom, values: frozenset[str]) -> bool:
+    return bool({anchor.lower() for anchor in atom.anchors} & values)
+
+
+def compute_candidate_coverage(
+    atom: BeamEvidenceAtom,
+    slots: tuple[BeamEvidenceSlot, ...],
+) -> BeamCandidateCoverage:
+    """Match one candidate atom to serving-visible evidence slots."""
+    matched: list[str] = []
+    features = {
+        "anchors": list(atom.anchors[:8]),
+        "dates": list(atom.dates[:6]),
+        "variants": list(atom.variant_labels[:8]),
+        "relation_markers": list(atom.relation_markers),
+        "source_like_score": round(atom.source_like_score, 4),
+    }
+    relation_markers = set(atom.relation_markers)
+    variants = _non_raw_variants(atom)
+    supported_marker = _slot_support(atom)
+
+    for slot in slots:
+        if slot.relation_markers:
+            if set(slot.relation_markers) & relation_markers and supported_marker:
+                matched.append(slot.slot_id)
+            continue
+        if slot.slot_id == "resolution_context" and atom.anchors:
+            matched.append(slot.slot_id)
+        elif slot.slot_id == "temporal_anchor" and atom.dates and supported_marker:
+            matched.append(slot.slot_id)
+        elif slot.slot_id == "date_anchor" and atom.dates and supported_marker:
+            matched.append(slot.slot_id)
+        elif slot.slot_id == "event_chain_start" and atom.dates and supported_marker:
+            matched.append(slot.slot_id)
+        elif slot.slot_id == "event_chain_middle" and atom.dates and (
+            len(atom.dates) > 1 or "source_marker" in relation_markers or variants
+        ):
+            matched.append(slot.slot_id)
+        elif slot.slot_id == "event_chain_end" and atom.dates and (
+            atom.anchors or "source_marker" in relation_markers or variants
+        ):
+            matched.append(slot.slot_id)
+        elif slot.slot_id == "primary_fact" and (atom.anchors or atom.source_like_score >= 0.45):
+            matched.append(slot.slot_id)
+        elif slot.slot_id == "bridge_fact" and (variants or atom.dates):
+            matched.append(slot.slot_id)
+        elif slot.slot_id == "supporting_fact" and atom.source_like_score >= 0.35:
+            matched.append(slot.slot_id)
+        elif slot.slot_id == "session_diversity" and variants:
+            matched.append(slot.slot_id)
+        elif slot.slot_id == "earlier_state" and atom.dates and supported_marker:
+            earlier_hint = _anchor_matches(atom, _EARLIER_STATE_ANCHORS)
+            later_hint = _anchor_matches(atom, _LATER_STATE_ANCHORS)
+            if earlier_hint or not later_hint:
+                matched.append(slot.slot_id)
+        elif slot.slot_id == "later_state" and atom.dates and supported_marker:
+            earlier_hint = _anchor_matches(atom, _EARLIER_STATE_ANCHORS)
+            later_hint = _anchor_matches(atom, _LATER_STATE_ANCHORS)
+            if later_hint or not earlier_hint:
+                matched.append(slot.slot_id)
+        elif slot.slot_id == "source_evidence" and (atom.anchors or atom.source_like_score >= 0.35):
+            matched.append(slot.slot_id)
+
+    slot_ids = tuple(dict.fromkeys(matched))
+    required_slots = {slot.slot_id for slot in slots if slot.required}
+    required_hits = len(required_slots & set(slot_ids))
+    coverage_score = (
+        0.45 * (required_hits / max(1, len(required_slots)))
+        + 0.20 * (len(slot_ids) / max(1, len(slots)))
+        + 0.15 * atom.source_like_score
+        + 0.10 * min(1.0, len(variants) / 3)
+        + 0.10 * min(1.0, atom.score)
+    )
+    non_match_reasons: list[str] = []
+    if not slot_ids:
+        if relation_markers and not supported_marker:
+            non_match_reasons.append("marker_without_topic_support")
+        else:
+            non_match_reasons.append("no_slot_match")
+
+    return BeamCandidateCoverage(
+        candidate_index=atom.candidate_index,
+        slot_ids=slot_ids,
+        coverage_score=round(coverage_score, 6),
+        evidence_features=features,
+        non_match_reasons=tuple(non_match_reasons),
+    )
+
+
+def compute_all_candidate_coverage(
+    atoms: list[BeamEvidenceAtom],
+    slots: tuple[BeamEvidenceSlot, ...],
+) -> list[BeamCandidateCoverage]:
+    """Compute slot coverage for every extracted atom."""
+    return [compute_candidate_coverage(atom, slots) for atom in atoms]
+
+
+def _date_values(candidate: dict[str, Any], memory: str) -> tuple[str, ...]:
+    values: list[str] = []
+    created_at = str(candidate.get("created_at", "") or "")
+    if len(created_at) >= 10:
+        values.append(created_at[:10])
+    values.extend(re.findall(r"\b\d{4}-\d{2}-\d{2}\b", memory))
+    return tuple(dict.fromkeys(values))
+
+
+def _entity_values(memory: str) -> tuple[str, ...]:
+    entities: list[str] = []
+    for token in re.findall(r"\b[A-Z][A-Za-z0-9_+#.-]{2,}\b", memory):
+        if token.lower() not in _STOPWORDS:
+            entities.append(token)
+    for token in re.findall(r"\b[a-z0-9_+#./-]{4,}\b", memory.lower()):
+        if token not in _STOPWORDS:
+            entities.append(token)
+    return tuple(dict.fromkeys(entities[:24]))
+
+
+def extract_evidence_atom(
+    candidate: dict[str, Any],
+    candidate_index: int,
+    query_anchors: tuple[str, ...],
+) -> BeamEvidenceAtom:
+    """Extract serving-visible evidence features for one candidate."""
+    memory = str(candidate.get("memory", "") or "")
+    lowered = memory.lower()
+    anchors = tuple(anchor for anchor in query_anchors if anchor.lower() in lowered)
+    dates = _date_values(candidate, memory)
+    entities = _entity_values(memory)
+    score_debug = candidate.get("score_debug") if isinstance(candidate.get("score_debug"), dict) else {}
+    variants = tuple(str(v) for v in score_debug.get("variants", []) if v)
+
+    markers: list[str] = []
+    words = set(re.findall(r"[a-z0-9_+#./-]+", lowered))
+    if words & _POSITIVE_MARKERS:
+        markers.append("positive")
+    if words & _NEGATIVE_MARKERS:
+        markers.append("negative")
+    if re.search(r"\b(i'm|i am|i've|i need|i completed|we completed|we need)\b", lowered):
+        markers.append("first_person")
+    if "->->" in lowered or "[observed:" in lowered or "time anchor" in lowered:
+        markers.append("source_marker")
+
+    source_like = 0.0
+    if anchors:
+        source_like += 0.25
+    if dates:
+        source_like += 0.20
+    if "first_person" in markers:
+        source_like += 0.20
+    if "source_marker" in markers:
+        source_like += 0.10
+    if 60 <= len(memory) <= 900:
+        source_like += 0.15
+
+    return BeamEvidenceAtom(
+        candidate_id=str(candidate.get("id", "") or f"candidate-{candidate_index}"),
+        candidate_index=candidate_index,
+        dates=dates,
+        entities=entities,
+        anchors=anchors,
+        variant_labels=variants,
+        source_like_score=max(0.0, min(1.0, source_like)),
+        relation_markers=tuple(dict.fromkeys(markers)),
+        score=float(candidate.get("score", 0.0) or 0.0),
+    )
+
+
+def extract_evidence_atoms(
+    candidates: list[dict[str, Any]],
+    query: str,
+    max_grouping_candidates: int = MAX_GROUPING_CANDIDATES,
+) -> list[BeamEvidenceAtom]:
+    """Extract atoms for the bounded candidate pool."""
+    query_anchors = extract_query_anchors(query)
+    capped = candidates[: max(1, max_grouping_candidates)]
+    return [
+        extract_evidence_atom(candidate, index, query_anchors)
+        for index, candidate in enumerate(capped)
+    ]
+
+
+def _overlap(left: tuple[str, ...], right: tuple[str, ...]) -> set[str]:
+    return {value.lower() for value in left} & {value.lower() for value in right}
+
+
+def _bundle_score(
+    bundle_type: str,
+    atoms: tuple[BeamEvidenceAtom, ...],
+    plan: BeamRetrievalPlan,
+) -> tuple[float, dict[str, Any]]:
+    dates = {date for atom in atoms for date in atom.dates}
+    variants = {variant for atom in atoms for variant in atom.variant_labels}
+    anchors = {anchor.lower() for atom in atoms for anchor in atom.anchors}
+    relation_markers = {marker for atom in atoms for marker in atom.relation_markers}
+    shared_entities = set()
+    if len(atoms) > 1:
+        shared_entities = _overlap(atoms[0].entities, atoms[1].entities)
+        for atom in atoms[2:]:
+            shared_entities &= {entity.lower() for entity in atom.entities}
+
+    required = set(plan.required_relations)
+    relation_coverage = 1.0 if bundle_type in required else 0.35
+    if "positive" in relation_markers and "negative" in relation_markers:
+        relation_coverage = max(relation_coverage, 0.85)
+    entity_anchor_overlap = min(1.0, (len(shared_entities) + len(anchors)) / 4)
+    date_diversity = min(1.0, len(dates) / max(1, min(3, len(atoms))))
+    facet_diversity = min(1.0, len(variants) / 3)
+    max_member_score = max((atom.score for atom in atoms), default=0.0)
+    source_like_mean = (
+        sum(atom.source_like_score for atom in atoms) / len(atoms) if atoms else 0.0
+    )
+    score = (
+        0.35 * relation_coverage
+        + 0.20 * entity_anchor_overlap
+        + 0.15 * date_diversity
+        + 0.15 * max_member_score
+        + 0.10 * facet_diversity
+        + 0.05 * source_like_mean
+    )
+    features = {
+        "relation_coverage": round(relation_coverage, 4),
+        "entity_anchor_overlap": round(entity_anchor_overlap, 4),
+        "date_diversity": round(date_diversity, 4),
+        "max_member_score": round(max_member_score, 4),
+        "facet_diversity": round(facet_diversity, 4),
+        "source_like_mean": round(source_like_mean, 4),
+        "dates": sorted(dates),
+        "variants": sorted(variants),
+        "relation_markers": sorted(relation_markers),
+    }
+    return score, features
+
+
+def _make_bundle(
+    bundle_type: str,
+    atoms: tuple[BeamEvidenceAtom, ...],
+    plan: BeamRetrievalPlan,
+    suffix: str,
+) -> BeamSourceSetBundle:
+    score, features = _bundle_score(bundle_type, atoms, plan)
+    indexes = tuple(atom.candidate_index for atom in atoms)
+    return BeamSourceSetBundle(
+        bundle_id=f"{bundle_type}:{suffix}",
+        bundle_type=bundle_type,
+        candidate_indexes=indexes,
+        score=round(score, 6),
+        coverage_features=features,
+    )
+
+
+def build_beam_source_set_bundles(
+    candidates: list[dict[str, Any]],
+    atoms: list[BeamEvidenceAtom],
+    plan: BeamRetrievalPlan,
+) -> list[BeamSourceSetBundle]:
+    """Build relation-aware candidate bundles."""
+    bundles: list[BeamSourceSetBundle] = []
+    for atom in atoms:
+        bundles.append(_make_bundle("fallback_singleton", (atom,), plan, str(atom.candidate_index)))
+
+    for left_index, left in enumerate(atoms):
+        for right in atoms[left_index + 1 :]:
+            shared_entities = _overlap(left.entities, right.entities)
+            shared_anchors = _overlap(left.anchors, right.anchors)
+            shared = shared_entities or shared_anchors
+            date_diverse = bool(set(left.dates) ^ set(right.dates))
+            variant_diverse = bool(set(left.variant_labels) ^ set(right.variant_labels))
+            markers = set(left.relation_markers) | set(right.relation_markers)
+
+            if (
+                plan.question_type == "contradiction_resolution"
+                and shared
+                and {"positive", "negative"}.issubset(markers)
+            ):
+                bundles.append(
+                    _make_bundle(
+                        "contradiction_pair",
+                        (left, right),
+                        plan,
+                        f"{left.candidate_index}-{right.candidate_index}",
+                    )
+                )
+            if (
+                plan.question_type == "event_ordering"
+                and date_diverse
+                and (shared or variant_diverse)
+            ):
+                bundles.append(
+                    _make_bundle(
+                        "ordered_event_chain",
+                        (left, right),
+                        plan,
+                        f"{left.candidate_index}-{right.candidate_index}",
+                    )
+                )
+            if (
+                plan.question_type == "multi_session_reasoning"
+                and variant_diverse
+                and (shared or date_diverse)
+            ):
+                bundles.append(
+                    _make_bundle(
+                        "cross_session_bridge",
+                        (left, right),
+                        plan,
+                        f"{left.candidate_index}-{right.candidate_index}",
+                    )
+                )
+            if (
+                plan.question_type == "temporal_reasoning"
+                and date_diverse
+                and (shared or left.anchors or right.anchors)
+            ):
+                bundles.append(
+                    _make_bundle(
+                        "temporal_anchor_set",
+                        (left, right),
+                        plan,
+                        f"{left.candidate_index}-{right.candidate_index}",
+                    )
+                )
+
+    bundles.sort(
+        key=lambda bundle: (
+            bundle.bundle_type == "fallback_singleton",
+            -bundle.score,
+            len(bundle.candidate_indexes),
+            bundle.candidate_indexes,
+        )
+    )
+    return bundles
+
+
+def compile_beam_answer_context(
+    candidates: list[dict[str, Any]],
+    bundles: list[BeamSourceSetBundle],
+    plan: BeamRetrievalPlan,
+    return_limit: int,
+    candidate_coverage: list[BeamCandidateCoverage] | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Compile answer candidates from ranked source-set coverage."""
+    answer_window = max(1, min(plan.answer_window, len(candidates)))
+    return_limit = max(answer_window, min(return_limit, len(candidates)))
+    baseline_indexes = list(range(answer_window))
+    selected: list[int] = []
+    selected_set: set[int] = set()
+    selected_bundle_ids: list[str] = []
+    selected_reasons: dict[int, str] = {}
+    selected_trace: list[dict[str, Any]] = []
+    fallback_reason = None
+
+    non_singleton_exists = any(
+        bundle.bundle_type != "fallback_singleton" for bundle in bundles
+    )
+    coverage_by_index = {
+        coverage.candidate_index: coverage
+        for coverage in (candidate_coverage or [])
+        if coverage.candidate_index < len(candidates)
+    }
+    candidate_bundle_bonus: dict[int, tuple[float, str]] = {}
+    bundles_by_id = {bundle.bundle_id: bundle for bundle in bundles}
+    for bundle in bundles:
+        if bundle.bundle_type == "fallback_singleton":
+            continue
+        for index in bundle.candidate_indexes:
+            current = candidate_bundle_bonus.get(index, (0.0, ""))
+            if bundle.score > current[0]:
+                candidate_bundle_bonus[index] = (bundle.score, bundle.bundle_id)
+
+    all_slots = {slot_id for coverage in coverage_by_index.values() for slot_id in coverage.slot_ids}
+    required_slots = {
+        slot_id
+        for coverage in coverage_by_index.values()
+        for slot_id in coverage.slot_ids
+        if not slot_id.endswith("_context")
+    }
+    baseline_covered_slots = {
+        slot_id
+        for index in baseline_indexes
+        for slot_id in (coverage_by_index.get(index) or BeamCandidateCoverage(index, (), 0.0, {})).slot_ids
+    }
+    covered_slots: set[str] = set()
+
+    if required_slots and required_slots <= baseline_covered_slots:
+        ordered_indexes = baseline_indexes + [
+            idx for idx in range(len(candidates)) if idx not in set(baseline_indexes)
+        ]
+        reranked = [candidates[index] for index in ordered_indexes[:return_limit]]
+        compiler_trace = BeamCompilerTrace(
+            selected=tuple(
+                {
+                    "id": candidates[index].get("id", ""),
+                    "from_rank": index + 1,
+                    "reason": "baseline_required_slot_coverage",
+                    "marginal_slots": [],
+                    "covered_slots": sorted(baseline_covered_slots),
+                }
+                for index in baseline_indexes
+            ),
+            dropped=(),
+            unresolved_slots=(),
+            category_hints=(BASELINE_PASSTHRU_REASON,),
+        )
+        debug = {
+            "selected_bundle_ids": [],
+            "selected_reasons": [
+                {
+                    "id": candidates[index].get("id", ""),
+                    "from_rank": index + 1,
+                    "to_rank": index + 1,
+                    "reason": "baseline_required_slot_coverage",
+                    "slot_ids": list(
+                        (coverage_by_index.get(index) or BeamCandidateCoverage(index, (), 0.0, {})).slot_ids
+                    ),
+                }
+                for index in baseline_indexes
+            ],
+            "ordered_original_ranks": [index + 1 for index in ordered_indexes[:return_limit]],
+            "fallback_reason": None,
+            "compiler_trace": asdict(compiler_trace),
+            "unresolved_slots": [],
+            "category_hints": [BASELINE_PASSTHRU_REASON],
+            "baseline_top_ranks": [index + 1 for index in baseline_indexes],
+            "compiled_top_ranks": [index + 1 for index in ordered_indexes[:answer_window]],
+            "displaced_baseline_ranks": [],
+            "displaced_high_confidence_count": 0,
+            "compiler_passthru_reason": BASELINE_PASSTHRU_REASON,
+            "slot_overcoverage_candidates": [
+                index + 1
+                for index, coverage in coverage_by_index.items()
+                if len(set(coverage.slot_ids) & required_slots) == len(required_slots)
+                and index not in baseline_indexes
+            ],
+            "non_regression_guard_triggered": True,
+        }
+        return reranked, debug
+
+    for bundle in bundles:
+        if len(selected) >= answer_window:
+            break
+        if bundle.bundle_type == "fallback_singleton":
+            continue
+        for index in bundle.candidate_indexes:
+            if len(selected) >= answer_window or index in selected_set:
+                continue
+            coverage = coverage_by_index.get(index)
+            if not coverage or not coverage.slot_ids:
+                continue
+            slot_ids = set(coverage.slot_ids)
+            marginal_slots = slot_ids - covered_slots
+            selected.append(index)
+            selected_set.add(index)
+            covered_slots |= slot_ids
+            selected_reasons[index] = f"bundle_seed:{bundle.bundle_id}"
+            if bundle.bundle_id not in selected_bundle_ids:
+                selected_bundle_ids.append(bundle.bundle_id)
+            selected_trace.append(
+                {
+                    "id": candidates[index].get("id", ""),
+                    "from_rank": index + 1,
+                    "reason": f"bundle_seed:{bundle.bundle_id}",
+                    "marginal_slots": sorted(marginal_slots),
+                    "covered_slots": sorted(covered_slots),
+                }
+            )
+
+    while len(selected) < answer_window:
+        best: tuple[float, int, set[str], str] | None = None
+        for index in range(len(candidates)):
+            if index in selected_set:
+                continue
+            coverage = coverage_by_index.get(index)
+            slot_ids = set(coverage.slot_ids) if coverage else set()
+            marginal_slots = slot_ids - covered_slots
+            if not marginal_slots:
+                continue
+            bundle_score, bundle_id = candidate_bundle_bonus.get(index, (0.0, ""))
+            candidate_score = float(candidates[index].get("score", 0.0) or 0.0)
+            value = (
+                100.0 * len(required_slots & marginal_slots)
+                + 10.0 * len(marginal_slots)
+                + (coverage.coverage_score if coverage else 0.0)
+                + bundle_score
+                + (0.01 * candidate_score)
+            )
+            if best is None or (value, -index) > (best[0], -best[1]):
+                reason = "marginal_slot_coverage"
+                if bundle_id:
+                    reason = f"marginal_slot_coverage:{bundle_id}"
+                best = (value, index, marginal_slots, reason)
+        if best is None:
+            break
+        _value, index, marginal_slots, reason = best
+        selected.append(index)
+        selected_set.add(index)
+        covered_slots |= marginal_slots
+        selected_reasons[index] = reason
+        bundle_id = candidate_bundle_bonus.get(index, (0.0, ""))[1]
+        if bundle_id and bundle_id not in selected_bundle_ids:
+            selected_bundle_ids.append(bundle_id)
+        selected_trace.append(
+            {
+                "id": candidates[index].get("id", ""),
+                "from_rank": index + 1,
+                "reason": reason,
+                "marginal_slots": sorted(marginal_slots),
+                "covered_slots": sorted(covered_slots),
+            }
+        )
+        bundle = bundles_by_id.get(bundle_id)
+        if bundle:
+            for member_index in bundle.candidate_indexes:
+                if len(selected) >= answer_window or member_index in selected_set:
+                    continue
+                member_coverage = coverage_by_index.get(member_index)
+                member_slots = set(member_coverage.slot_ids) if member_coverage else set()
+                member_marginal_slots = member_slots - covered_slots
+                selected.append(member_index)
+                selected_set.add(member_index)
+                covered_slots |= member_slots
+                selected_reasons[member_index] = f"bundle_member:{bundle.bundle_id}"
+                selected_trace.append(
+                    {
+                        "id": candidates[member_index].get("id", ""),
+                        "from_rank": member_index + 1,
+                        "reason": f"bundle_member:{bundle.bundle_id}",
+                        "marginal_slots": sorted(member_marginal_slots),
+                        "covered_slots": sorted(covered_slots),
+                    }
+                )
+
+    if not selected or not any(
+        bundles_by_id.bundle_id in selected_bundle_ids
+        and bundles_by_id.bundle_type != "fallback_singleton"
+        for bundles_by_id in bundles
+    ) and not covered_slots:
+        fallback_reason = "NO_BUNDLE_FORMED_FALLBACK"
+        selected = []
+        selected_set = set()
+        selected_reasons = {}
+        selected_trace = []
+        covered_slots = set()
+
+    for bundle in bundles:
+        if len(selected) >= answer_window:
+            break
+        if bundle.bundle_type == "fallback_singleton":
+            continue
+        for index in bundle.candidate_indexes:
+            if len(selected) >= answer_window:
+                break
+            if index in selected_set:
+                continue
+            coverage = coverage_by_index.get(index)
+            if not coverage or not coverage.slot_ids:
+                continue
+            selected.append(index)
+            selected_set.add(index)
+            selected_reasons[index] = f"bundle_context_fill:{bundle.bundle_id}"
+
+    for index in range(len(candidates)):
+        if len(selected) >= answer_window:
+            break
+        if index not in selected_set:
+            selected.append(index)
+            selected_set.add(index)
+            selected_reasons.setdefault(index, "score_order_fill")
+
+    ordered_indexes = selected + [idx for idx in range(len(candidates)) if idx not in selected_set]
+    reranked = [candidates[index] for index in ordered_indexes[:return_limit]]
+    compiled_top_set = set(ordered_indexes[:answer_window])
+    displaced_baseline_ranks = [
+        index + 1 for index in baseline_indexes if index not in compiled_top_set
+    ]
+    selected_reasons_payload = [
+        {
+            "id": candidates[index].get("id", ""),
+            "from_rank": index + 1,
+            "to_rank": new_index + 1,
+            "reason": selected_reasons.get(index, ""),
+            "slot_ids": list((coverage_by_index.get(index) or BeamCandidateCoverage(index, (), 0.0, {})).slot_ids),
+        }
+        for new_index, index in enumerate(selected)
+    ]
+    dropped_payload = [
+        {
+            "id": candidates[index].get("id", ""),
+            "from_rank": index + 1,
+            "slot_ids": list(coverage.slot_ids),
+            "reason": "lower_marginal_coverage" if coverage.slot_ids else "no_slot_match",
+        }
+        for index, coverage in sorted(
+            coverage_by_index.items(),
+            key=lambda item: (-item[1].coverage_score, item[0]),
+        )
+        if index not in selected_set
+    ][:12]
+    unresolved_slots = tuple(sorted((required_slots or all_slots) - covered_slots))
+    category_hints: list[str] = []
+    if fallback_reason:
+        category_hints.append("ASSEMBLER_NO_BUNDLE_FALLBACK")
+    if unresolved_slots:
+        category_hints.append("SOURCE_SET_INCOMPLETE")
+    if plan.question_type == "event_ordering" and unresolved_slots:
+        category_hints.append("RECALL_DEBT:event_chain_missing")
+    if not all_slots:
+        category_hints.append("RECALL_DEBT:no_slot_candidates")
+    compiler_trace = BeamCompilerTrace(
+        selected=tuple(selected_trace),
+        dropped=tuple(dropped_payload),
+        unresolved_slots=unresolved_slots,
+        category_hints=tuple(dict.fromkeys(category_hints)),
+    )
+    debug = {
+        "selected_bundle_ids": selected_bundle_ids,
+        "selected_reasons": selected_reasons_payload,
+        "ordered_original_ranks": [index + 1 for index in ordered_indexes[:return_limit]],
+        "fallback_reason": fallback_reason,
+        "compiler_trace": asdict(compiler_trace),
+        "unresolved_slots": list(unresolved_slots),
+        "category_hints": list(compiler_trace.category_hints),
+        "baseline_top_ranks": [index + 1 for index in baseline_indexes],
+        "compiled_top_ranks": [index + 1 for index in ordered_indexes[:answer_window]],
+        "displaced_baseline_ranks": displaced_baseline_ranks,
+        "displaced_high_confidence_count": sum(
+            1
+            for rank in displaced_baseline_ranks
+            if float(candidates[rank - 1].get("score", 0.0) or 0.0) >= 0.7
+        ),
+        "compiler_passthru_reason": None,
+        "slot_overcoverage_candidates": [
+            index + 1
+            for index, coverage in coverage_by_index.items()
+            if len(set(coverage.slot_ids) & required_slots) == len(required_slots)
+        ],
+        "non_regression_guard_triggered": False,
+    }
+    return reranked, debug
+
+
+def assemble_beam_source_set_context(
+    candidates: list[dict[str, Any]],
+    query: str,
+    question_type: str,
+    answer_window: int,
+    return_limit: int,
+    facets: list[tuple[str, str]] | tuple[tuple[str, str], ...] | None = None,
+    max_grouping_candidates: int = MAX_GROUPING_CANDIDATES,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Plan, group, and compile BEAM answer context from source-set bundles."""
+    started = time.perf_counter()
+    if not candidates:
+        return [], {
+            "enabled": True,
+            "question_type": question_type,
+            "candidate_count": 0,
+            "answer_window": 0,
+            "return_limit": 0,
+            "max_grouping_candidates": max_grouping_candidates,
+            "fallback_reason": "NO_CANDIDATES",
+            "ordered_original_ranks": [],
+            "selected_reasons": [],
+            "elapsed_ms": 0.0,
+        }
+
+    plan = build_beam_retrieval_plan(query, question_type, answer_window, facets=facets)
+    query_anchors = extract_query_anchors(query)
+    slots = build_evidence_slots(plan, query_anchors)
+    atoms = extract_evidence_atoms(
+        candidates,
+        query,
+        max_grouping_candidates=max_grouping_candidates,
+    )
+    candidate_coverage = compute_all_candidate_coverage(atoms, slots)
+    bundles = build_beam_source_set_bundles(candidates, atoms, plan)
+    reranked, compiler_debug = compile_beam_answer_context(
+        candidates,
+        bundles,
+        plan,
+        return_limit,
+        candidate_coverage=candidate_coverage,
+    )
+    bundle_counts: dict[str, int] = {}
+    for bundle in bundles:
+        bundle_counts[bundle.bundle_type] = bundle_counts.get(bundle.bundle_type, 0) + 1
+    top_bundles = [
+        {
+            "bundle_id": bundle.bundle_id,
+            "bundle_type": bundle.bundle_type,
+            "candidate_ranks": [idx + 1 for idx in bundle.candidate_indexes],
+            "score": bundle.score,
+            "coverage_features": bundle.coverage_features,
+        }
+        for bundle in bundles[:12]
+    ]
+    debug = {
+        "enabled": True,
+        "question_type": question_type,
+        "candidate_count": len(candidates),
+        "answer_window": max(1, min(answer_window, len(candidates))),
+        "return_limit": max(1, min(return_limit, len(candidates))),
+        "max_grouping_candidates": max_grouping_candidates,
+        "plan": asdict(plan),
+        "coverage_plan": {
+            "slots": [asdict(slot) for slot in slots],
+            "required_slot_count": sum(1 for slot in slots if slot.required),
+        },
+        "atom_summary": {
+            "count": len(atoms),
+            "dated": sum(1 for atom in atoms if atom.dates),
+            "anchored": sum(1 for atom in atoms if atom.anchors),
+            "source_like_mean": round(
+                sum(atom.source_like_score for atom in atoms) / max(1, len(atoms)),
+                4,
+            ),
+        },
+        "bundle_summary": {
+            "count": len(bundles),
+            "by_type": dict(sorted(bundle_counts.items())),
+            "top_bundles": top_bundles,
+        },
+        "compiler_summary": {
+            "selected_bundle_ids": compiler_debug["selected_bundle_ids"],
+            "fallback_reason": compiler_debug["fallback_reason"],
+        },
+        "coverage_summary": {
+            "covered_slot_count": len(
+                {
+                    slot_id
+                    for reason in compiler_debug["selected_reasons"]
+                    for slot_id in reason.get("slot_ids", [])
+                }
+            ),
+            "unresolved_slot_count": len(compiler_debug["unresolved_slots"]),
+            "candidate_coverage_count": sum(
+                1 for coverage in candidate_coverage if coverage.slot_ids
+            ),
+        },
+        "compiler_trace": compiler_debug["compiler_trace"],
+        "unresolved_slots": compiler_debug["unresolved_slots"],
+        "category_hints": compiler_debug["category_hints"],
+        "fallback_reason": compiler_debug["fallback_reason"],
+        "selected_reasons": compiler_debug["selected_reasons"],
+        "ordered_original_ranks": compiler_debug["ordered_original_ranks"],
+        "baseline_top_ranks": compiler_debug["baseline_top_ranks"],
+        "compiled_top_ranks": compiler_debug["compiled_top_ranks"],
+        "displaced_baseline_ranks": compiler_debug["displaced_baseline_ranks"],
+        "displaced_high_confidence_count": compiler_debug["displaced_high_confidence_count"],
+        "compiler_passthru_reason": compiler_debug["compiler_passthru_reason"],
+        "slot_overcoverage_candidates": compiler_debug["slot_overcoverage_candidates"],
+        "non_regression_guard_triggered": compiler_debug["non_regression_guard_triggered"],
+        "elapsed_ms": round((time.perf_counter() - started) * 1000, 3),
+    }
+    return reranked, debug

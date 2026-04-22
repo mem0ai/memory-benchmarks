@@ -245,8 +245,10 @@ class Mem0Client:
         top_k: int = 200,
         rerank: bool = False,
         score_debug: bool = False,
+        metadata: dict | None = None,
     ) -> list[dict]:
         """Search memories. Returns list of results sorted by score descending."""
+        del metadata  # Reserved for backend-specific search enrichment.
         if self.mode == "oss":
             return await self._search_oss(query, user_id, top_k, rerank)
         else:
