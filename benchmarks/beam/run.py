@@ -91,6 +91,7 @@ VALID_CHAT_SIZES = ["100K", "500K", "1M", "10M"]
 DEFAULT_DATASET_DIR = "datasets/beam"
 CHUNK_SIZE = 2  # turns per ingestion chunk
 SOURCE_DIAGNOSTIC_CUTOFFS = (10, 20, 50)
+SOURCE_RECALL_GATE_CUTOFF_LABEL = "top_10"
 SEMANTIC_TEMPORAL_COVERAGE_MIN = 0.95
 RUN_WALLCLOCK_CLUSTER_MAX = 0.50
 REQUIRED_PITH_BENCHMARK_ENV = (
@@ -562,6 +563,121 @@ def compute_source_diagnostics_summary(
             key: dict(sorted(value.items())) for key, value in sorted(by_question_type.items())
         },
         "source_hits_by_cutoff": dict(sorted(source_hits_by_cutoff.items())),
+    }
+
+
+def _source_set_fallback_status(
+    evaluation: dict[str, Any],
+    require_source_set_assembly: bool,
+) -> tuple[str, int, list[str]]:
+    question_id = evaluation.get("question_id", "unknown")
+    query_debug = (evaluation.get("retrieval") or {}).get("query_debug") or {}
+    source_set_debug = query_debug.get("source_set_assembly")
+    if source_set_debug is None:
+        if require_source_set_assembly:
+            return (
+                "UNKNOWN",
+                0,
+                [f"{question_id}: source_set_assembly debug missing"],
+            )
+        return "NOT_REQUIRED", 0, []
+
+    fallback_reason = source_set_debug.get("fallback_reason")
+    if fallback_reason == "NO_BUNDLE_FORMED_FALLBACK":
+        return "FALLBACK", 1, []
+    return "KNOWN", 0, []
+
+
+def evaluate_source_recall_gate(
+    evaluations: list[dict[str, Any]],
+    *,
+    min_source_hits_top_10: int,
+    min_complete_source_questions_top_10: int,
+    max_source_set_fallbacks: int,
+    require_source_set_assembly: bool,
+) -> dict[str, Any]:
+    """Evaluate the fresh-live source recall gate before paid scoring."""
+    summary = compute_source_diagnostics_summary(evaluations)
+    cutoff_summary = (summary.get("source_hits_by_cutoff") or {}).get(
+        SOURCE_RECALL_GATE_CUTOFF_LABEL
+    )
+    failures: list[str] = []
+    per_question: list[dict[str, Any]] = []
+    fallback_count = 0
+    fallback_status = "KNOWN"
+
+    for evaluation in evaluations:
+        diagnostics = evaluation.get("source_diagnostics") or {}
+        cutoff_diag = (diagnostics.get("cutoffs") or {}).get(
+            SOURCE_RECALL_GATE_CUTOFF_LABEL,
+            {},
+        )
+        status, count, status_failures = _source_set_fallback_status(
+            evaluation,
+            require_source_set_assembly,
+        )
+        fallback_count += count
+        if status == "UNKNOWN":
+            fallback_status = "UNKNOWN"
+        failures.extend(status_failures)
+        per_question.append(
+            {
+                "question_id": evaluation.get("question_id", ""),
+                "question_type": evaluation.get("question_type", "unknown"),
+                "retrieval_root_cause": diagnostics.get(
+                    "retrieval_root_cause",
+                    "UNKNOWN",
+                ),
+                "source_hits_top_10": int(cutoff_diag.get("source_hits", 0) or 0),
+                "source_total_top_10": int(cutoff_diag.get("source_total", 0) or 0),
+                "complete_top_10": bool(cutoff_diag.get("complete")),
+                "fallback_status": status,
+            }
+        )
+
+    if not cutoff_summary or int(cutoff_summary.get("total", 0) or 0) == 0:
+        failures.append(f"{SOURCE_RECALL_GATE_CUTOFF_LABEL} source diagnostics missing")
+        source_hits = 0
+        source_total = 0
+        complete_questions = 0
+    else:
+        source_hits = int(cutoff_summary.get("hits", 0) or 0)
+        source_total = int(cutoff_summary.get("total", 0) or 0)
+        complete_questions = int(cutoff_summary.get("complete_questions", 0) or 0)
+
+    if source_hits < min_source_hits_top_10:
+        failures.append(
+            f"source_hits_top_10={source_hits} < {min_source_hits_top_10}"
+        )
+    if complete_questions < min_complete_source_questions_top_10:
+        failures.append(
+            "complete_questions_top_10="
+            f"{complete_questions} < {min_complete_source_questions_top_10}"
+        )
+    if fallback_count > max_source_set_fallbacks:
+        failures.append(
+            f"source_set_fallbacks={fallback_count} > {max_source_set_fallbacks}"
+        )
+
+    return {
+        "required": True,
+        "status": "FAILED" if failures else "PASSED",
+        "thresholds": {
+            "min_source_hits_top_10": min_source_hits_top_10,
+            "min_complete_source_questions_top_10": min_complete_source_questions_top_10,
+            "max_source_set_fallbacks": max_source_set_fallbacks,
+        },
+        "actuals": {
+            "source_hits_top_10": source_hits,
+            "source_total_top_10": source_total,
+            "complete_questions_top_10": complete_questions,
+            "total_questions": len(evaluations),
+            "source_set_fallbacks": fallback_count,
+            "fallback_status": fallback_status,
+        },
+        "failures": failures,
+        "summary": summary,
+        "per_question": per_question,
     }
 
 
@@ -1254,19 +1370,15 @@ async def compute_event_ordering_score(
 # ===============================================================================
 
 
-async def process_question(
+async def retrieve_question_candidates(
     question_data: dict,
     qi: int,
     chat_size: str,
     conv_idx: int,
     user_id: str,
     mem0: Any,
-    answerer: LLMClient,
-    judge_llm: LLMClient,
     cutoffs: list[int],
     top_k: int,
-    predict_only: bool,
-    logger: Any,
     score_debug: bool = False,
     conversation_meta: dict | None = None,
     expected_sources: list[dict[str, Any]] | None = None,
@@ -1275,10 +1387,10 @@ async def process_question(
     beam_source_context_pack: bool = False,
     beam_source_set_assembly: bool = False,
 ) -> dict[str, Any]:
-    """Process a single question: search + answer + rubric judge at multiple cutoffs.
+    """Run BEAM search and source diagnostics without answer or judge calls.
 
     Returns:
-        Result dict suitable for JSON serialization and checkpointing.
+        Result dict matching the existing predict-only output shape.
     """
     question_type = question_data.get("question_type", "unknown")
     question_id = f"{chat_size}_{conv_idx}_q{qi}_{question_type}"
@@ -1337,8 +1449,23 @@ async def process_question(
     if query_debug:
         result["retrieval"]["query_debug"] = query_debug
 
-    if predict_only:
-        return result
+    return result
+
+
+async def score_question_candidates(
+    result: dict[str, Any],
+    answerer: LLMClient,
+    judge_llm: LLMClient,
+    cutoffs: list[int],
+    logger: Any,
+) -> dict[str, Any]:
+    """Score a previously retrieved BEAM candidate surface."""
+    question_type = result.get("question_type", "unknown")
+    question_id = result.get("question_id", "unknown")
+    question_text = result.get("question", "")
+    rubric = list(result.get("rubric") or [])
+    formatted = list((result.get("retrieval") or {}).get("search_results") or [])
+    source_diagnostics = result.get("source_diagnostics") or {}
 
     # --- Answer + Judge at each cutoff ---
     cutoff_results: dict[str, dict[str, Any]] = {}
@@ -1425,6 +1552,50 @@ async def process_question(
 
     result["cutoff_results"] = cutoff_results
     return result
+
+
+async def process_question(
+    question_data: dict,
+    qi: int,
+    chat_size: str,
+    conv_idx: int,
+    user_id: str,
+    mem0: Any,
+    answerer: LLMClient,
+    judge_llm: LLMClient,
+    cutoffs: list[int],
+    top_k: int,
+    predict_only: bool,
+    logger: Any,
+    score_debug: bool = False,
+    conversation_meta: dict | None = None,
+    expected_sources: list[dict[str, Any]] | None = None,
+    answer_cutoff: int | None = None,
+    beam_source_set_rerank: bool = False,
+    beam_source_context_pack: bool = False,
+    beam_source_set_assembly: bool = False,
+) -> dict[str, Any]:
+    """Process a single question: search + optional answer/judge scoring."""
+    result = await retrieve_question_candidates(
+        question_data=question_data,
+        qi=qi,
+        chat_size=chat_size,
+        conv_idx=conv_idx,
+        user_id=user_id,
+        mem0=mem0,
+        cutoffs=cutoffs,
+        top_k=top_k,
+        score_debug=score_debug,
+        conversation_meta=conversation_meta,
+        expected_sources=expected_sources,
+        answer_cutoff=answer_cutoff,
+        beam_source_set_rerank=beam_source_set_rerank,
+        beam_source_context_pack=beam_source_context_pack,
+        beam_source_set_assembly=beam_source_set_assembly,
+    )
+    if predict_only:
+        return result
+    return await score_question_candidates(result, answerer, judge_llm, cutoffs, logger)
 
 
 # ===============================================================================
@@ -1590,6 +1761,34 @@ def parse_args() -> argparse.Namespace:
         "--beam-source-set-assembly",
         action="store_true",
         help="Enable benchmark-only BEAM source-set assembly compiler",
+    )
+    parser.add_argument(
+        "--require-source-recall-gate",
+        action="store_true",
+        help="Fail before answer+judge when live source recall is below gate thresholds",
+    )
+    parser.add_argument(
+        "--min-source-hits-top-10",
+        type=int,
+        default=24,
+        help="Minimum top-10 expected-source hits required by source recall gate",
+    )
+    parser.add_argument(
+        "--min-complete-source-questions-top-10",
+        type=int,
+        default=5,
+        help="Minimum questions with complete expected source set in top-10",
+    )
+    parser.add_argument(
+        "--max-source-set-fallbacks",
+        type=int,
+        default=0,
+        help="Maximum allowed source-set assembly fallback count in strict gate mode",
+    )
+    parser.add_argument(
+        "--source-recall-gate-report",
+        default=None,
+        help="Optional path for source recall gate failure/pass report JSON",
     )
     parser.add_argument("--run-id", default=None, help="Reuse a specific run_id for resume")
     parser.add_argument(
@@ -1760,13 +1959,22 @@ async def async_main() -> None:
             api_key=args.mem0_api_key if backend == "cloud" else None,
             rpm=args.rpm,
         )
-    answerer = LLMClient(
-        model=args.answerer_model, provider=args.provider, rpm=args.rpm
-    )
     judge_provider = args.judge_provider or args.provider
-    judge_llm = LLMClient(
-        model=args.judge_model, provider=judge_provider, rpm=args.rpm
-    )
+    answerer: LLMClient | None = None
+    judge_llm: LLMClient | None = None
+
+    def get_llm_clients() -> tuple[LLMClient, LLMClient]:
+        nonlocal answerer, judge_llm
+        if answerer is None:
+            answerer = LLMClient(
+                model=args.answerer_model, provider=args.provider, rpm=args.rpm
+            )
+        if judge_llm is None:
+            judge_llm = LLMClient(
+                model=args.judge_model, provider=judge_provider, rpm=args.rpm
+            )
+        return answerer, judge_llm
+
     shutdown = GracefulShutdown()
 
     all_evaluations: list[dict] = []
@@ -1809,6 +2017,7 @@ async def async_main() -> None:
         return
 
     existing_ids = {e["question_id"] for e in all_evaluations}
+    strict_source_recall_gate = args.require_source_recall_gate and not args.predict_only
 
     # Track user_ids: (chat_size, conv_idx) -> user_id
     conv_user_ids: dict[tuple[str, int], str] = {}
@@ -1958,27 +2167,47 @@ async def async_main() -> None:
                     if qid in existing_ids:
                         continue
 
-                    result = await process_question(
-                        question_data=q_data,
-                        qi=qi,
-                        chat_size=size,
-                        conv_idx=ci,
-                        user_id=uid,
-                        mem0=mem0,
-                        answerer=answerer,
-                        judge_llm=judge_llm,
-                        cutoffs=cutoffs,
-                        top_k=args.top_k,
-                        predict_only=args.predict_only,
-                        logger=logger,
-                        score_debug=args.score_debug,
-                        conversation_meta=meta,
-                        expected_sources=expected_sources_by_question.get(question_id, []),
-                        answer_cutoff=cutoffs[0] if cutoffs else args.top_k,
-                        beam_source_set_rerank=args.beam_source_set_rerank,
-                        beam_source_context_pack=args.beam_source_context_pack,
-                        beam_source_set_assembly=args.beam_source_set_assembly,
-                    )
+                    if args.predict_only or strict_source_recall_gate:
+                        result = await retrieve_question_candidates(
+                            question_data=q_data,
+                            qi=qi,
+                            chat_size=size,
+                            conv_idx=ci,
+                            user_id=uid,
+                            mem0=mem0,
+                            cutoffs=cutoffs,
+                            top_k=args.top_k,
+                            score_debug=args.score_debug,
+                            conversation_meta=meta,
+                            expected_sources=expected_sources_by_question.get(question_id, []),
+                            answer_cutoff=cutoffs[0] if cutoffs else args.top_k,
+                            beam_source_set_rerank=args.beam_source_set_rerank,
+                            beam_source_context_pack=args.beam_source_context_pack,
+                            beam_source_set_assembly=args.beam_source_set_assembly,
+                        )
+                    else:
+                        answerer_client, judge_client = get_llm_clients()
+                        result = await process_question(
+                            question_data=q_data,
+                            qi=qi,
+                            chat_size=size,
+                            conv_idx=ci,
+                            user_id=uid,
+                            mem0=mem0,
+                            answerer=answerer_client,
+                            judge_llm=judge_client,
+                            cutoffs=cutoffs,
+                            top_k=args.top_k,
+                            predict_only=False,
+                            logger=logger,
+                            score_debug=args.score_debug,
+                            conversation_meta=meta,
+                            expected_sources=expected_sources_by_question.get(question_id, []),
+                            answer_cutoff=cutoffs[0] if cutoffs else args.top_k,
+                            beam_source_set_rerank=args.beam_source_set_rerank,
+                            beam_source_context_pack=args.beam_source_context_pack,
+                            beam_source_set_assembly=args.beam_source_set_assembly,
+                        )
 
                     # Save per-question checkpoint
                     result_path = os.path.join(output_dir, f"{qid}.json")
@@ -1988,6 +2217,87 @@ async def async_main() -> None:
                     pbar.update(1)
 
                 pbar.close()
+
+            if strict_source_recall_gate and not shutdown.requested:
+                gate_report = evaluate_source_recall_gate(
+                    all_evaluations,
+                    min_source_hits_top_10=args.min_source_hits_top_10,
+                    min_complete_source_questions_top_10=(
+                        args.min_complete_source_questions_top_10
+                    ),
+                    max_source_set_fallbacks=args.max_source_set_fallbacks,
+                    require_source_set_assembly=args.beam_source_set_assembly,
+                )
+                benchmark_protocol["source_recall_gate"] = gate_report
+                if args.source_recall_gate_report:
+                    save_result_json(args.source_recall_gate_report, gate_report)
+
+                if gate_report["status"] == "FAILED":
+                    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+                    failed_path = os.path.join(
+                        args.output_dir,
+                        f"beam_results_{timestamp}_source_recall_gate_failed.json",
+                    )
+                    source_diagnostics_summary = compute_source_diagnostics_summary(
+                        all_evaluations
+                    )
+                    save_result_json(
+                        failed_path,
+                        {
+                            "metadata": {
+                                "benchmark": "beam",
+                                "project_name": args.project_name,
+                                "run_id": run_id,
+                                "timestamp": timestamp,
+                                "mode": "protocol_failed_source_recall_gate",
+                                "answerer_model": None,
+                                "judge_model": None,
+                                "provider": args.provider,
+                                "judge_provider": None,
+                                "top_k": args.top_k,
+                                "top_k_cutoffs": [cutoff_label(c) for c in cutoffs],
+                                "chat_sizes": chat_sizes,
+                                "conversations": args.conversations,
+                                "total_questions": len(all_evaluations),
+                                "question_types": q_type_filter or BEAM_QUESTION_TYPES,
+                                "benchmark_protocol": benchmark_protocol,
+                            },
+                            "source_diagnostics_summary": source_diagnostics_summary,
+                            "source_recall_gate_report": gate_report,
+                            "metrics_by_cutoff": {},
+                            "evaluations": all_evaluations,
+                        },
+                    )
+                    print("\nSource recall gate failed:")
+                    for failure in gate_report["failures"]:
+                        print(f"  - {failure}")
+                    print(f"Source recall gate failure report saved to: {failed_path}")
+                    return
+
+                print("\nSource recall gate passed; proceeding to answer+judge scoring.")
+                answerer_client, judge_client = get_llm_clients()
+                score_pbar = tqdm(
+                    total=len(all_evaluations),
+                    desc="Scoring",
+                )
+                for result in all_evaluations:
+                    if shutdown.requested:
+                        break
+                    if "cutoff_results" not in result:
+                        await score_question_candidates(
+                            result,
+                            answerer_client,
+                            judge_client,
+                            cutoffs,
+                            logger,
+                        )
+                        result_path = os.path.join(
+                            output_dir,
+                            f"{result['question_id']}.json",
+                        )
+                        save_result_json(result_path, result)
+                    score_pbar.update(1)
+                score_pbar.close()
 
     # === Metrics / Unified Artifact ===
     if all_evaluations:
@@ -2024,6 +2334,7 @@ async def async_main() -> None:
                     "benchmark_protocol": benchmark_protocol,
                 },
                 "source_diagnostics_summary": source_diagnostics_summary,
+                "source_recall_gate_report": benchmark_protocol.get("source_recall_gate"),
                 "metrics_by_cutoff": metrics_by_cutoff,
                 "evaluations": all_evaluations,
             },
