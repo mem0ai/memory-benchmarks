@@ -265,17 +265,38 @@ def parse_beam_chat(chat_data: Any) -> list[list[dict]]:
     return []
 
 
-def batch_to_chunks(turns: list[dict], chunk_size: int = CHUNK_SIZE) -> list[list[dict]]:
+def batch_to_chunks(
+    turns: list[dict],
+    chunk_size: int = CHUNK_SIZE,
+    *,
+    chat_size: str | None = None,
+    conv_idx: int | None = None,
+    batch_idx: int | None = None,
+) -> list[list[dict]]:
     """Convert turns in a batch to message chunks for ingestion."""
     messages: list[dict] = []
-    for turn in turns:
+    for turn_idx, turn in enumerate(turns):
         role = turn.get("role", "user")
         content = turn.get("content", "")
         if not content:
             continue
         if role not in ("user", "assistant"):
             role = "user" if role.lower() in ("human", "user") else "assistant"
-        messages.append({"role": role, "content": content})
+        source_id = turn.get("id") or turn.get("turn_id") or turn.get("chat_id")
+        message = {
+            "role": role,
+            "content": content,
+            "beam_source_role": role,
+            "beam_source_turn_index": turn_idx,
+        }
+        if batch_idx is not None:
+            message["beam_source_batch_idx"] = batch_idx
+        if source_id is not None:
+            source_id_text = str(source_id)
+            message["beam_source_turn_id"] = source_id_text
+            if chat_size is not None and conv_idx is not None:
+                message["beam_source_key"] = f"{chat_size}_{conv_idx}:{source_id_text}"
+        messages.append(message)
 
     chunks: list[list[dict]] = []
     for i in range(0, len(messages), chunk_size):
@@ -460,6 +481,113 @@ def _classify_post_score_root_cause(retrieval_root_cause: str, score: float) -> 
     return "COMPLETE_IN_ANSWER_CONTEXT_FAIL"
 
 
+def _candidate_source_identity(result: dict[str, Any]) -> dict[str, str]:
+    identity: dict[str, str] = {}
+    containers = [result]
+    metadata = result.get("metadata")
+    if isinstance(metadata, dict):
+        containers.append(metadata)
+    score_debug = result.get("score_debug")
+    if isinstance(score_debug, dict):
+        containers.append(score_debug)
+
+    for container in containers:
+        for key in (
+            "beam_source_key",
+            "source_key",
+            "beam_source_turn_id",
+            "source_turn_id",
+            "beam_source_role",
+            "source_role",
+        ):
+            value = container.get(key)
+            if value is not None and value != "":
+                identity[key] = str(value)
+    return identity
+
+
+def _source_identity_matches(
+    candidate_identity: dict[str, str],
+    expected: dict[str, Any],
+) -> bool:
+    expected_key = str(expected.get("source_key", "") or "")
+    expected_id = str(expected.get("source_id", "") or "")
+    candidate_key = candidate_identity.get("beam_source_key") or candidate_identity.get("source_key")
+    candidate_id = (
+        candidate_identity.get("beam_source_turn_id")
+        or candidate_identity.get("source_turn_id")
+    )
+    return bool(
+        (expected_key and candidate_key == expected_key)
+        or (expected_id and candidate_id == expected_id)
+    )
+
+
+def compute_source_absence_diagnostics(
+    formatted_results: list[dict[str, Any]],
+    expected_sources: list[dict[str, Any]],
+    answer_cutoff: int,
+) -> dict[str, Any]:
+    """Classify expected-source absence using serving-visible source identity."""
+    candidate_identities = [_candidate_source_identity(result) for result in formatted_results]
+    identity_available = any(candidate_identities)
+    normalised_memories = [
+        _normalise_text(str(result.get("memory", ""))) for result in formatted_results
+    ]
+    per_source: list[dict[str, Any]] = []
+    by_state: dict[str, int] = defaultdict(int)
+
+    for expected in expected_sources:
+        identity_rank: int | None = None
+        for idx, identity in enumerate(candidate_identities, start=1):
+            if identity and _source_identity_matches(identity, expected):
+                identity_rank = idx
+                break
+
+        snippet_rank: int | None = None
+        snippet = expected.get("snippet", "")
+        if snippet:
+            for idx, memory in enumerate(normalised_memories, start=1):
+                if snippet in memory:
+                    snippet_rank = idx
+                    break
+
+        if identity_rank is not None and identity_rank <= answer_cutoff:
+            state = "present_in_answer_window"
+            rank = identity_rank
+        elif identity_rank is not None:
+            state = "ranked_below_answer_cutoff"
+            rank = identity_rank
+        elif snippet_rank is not None:
+            state = "present_without_source_identity"
+            rank = snippet_rank
+        elif not identity_available:
+            state = "source_identity_unavailable"
+            rank = None
+        else:
+            state = "absent_from_retrieval"
+            rank = None
+
+        by_state[state] += 1
+        per_source.append(
+            {
+                "source_key": expected.get("source_key", ""),
+                "source_id": expected.get("source_id", ""),
+                "ref_index": expected.get("ref_index"),
+                "state": state,
+                "rank": rank,
+                "identity_rank": identity_rank,
+                "snippet_rank": snippet_rank,
+            }
+        )
+
+    return {
+        "identity_available": identity_available,
+        "by_state": dict(sorted(by_state.items())),
+        "per_source": per_source,
+    }
+
+
 def compute_source_rank_diagnostics(
     formatted_results: list[dict[str, Any]],
     expected_sources: list[dict[str, Any]],
@@ -515,6 +643,11 @@ def compute_source_rank_diagnostics(
         cutoffs["all"],
         source_ref_count,
     )
+    absence_diagnostics = compute_source_absence_diagnostics(
+        formatted_results,
+        expected_sources,
+        answer_cutoff,
+    )
     return {
         "answer_cutoff": answer_label,
         "source_ref_count": source_ref_count,
@@ -522,6 +655,7 @@ def compute_source_rank_diagnostics(
         "duplicate_source_refs": source_ref_count - unique_source_count,
         "cutoffs": cutoffs,
         "source_ranks": source_ranks,
+        "source_absence_diagnostics": absence_diagnostics,
         "retrieval_root_cause": retrieval_root_cause,
         "post_score_root_cause": None,
     }
@@ -1094,7 +1228,17 @@ async def ingest_conversation(
             len(chunks_already_done),
         )
 
-    total_chunks = sum(len(batch_to_chunks(b)) for b in batches)
+    total_chunks = sum(
+        len(
+            batch_to_chunks(
+                b,
+                chat_size=chat_size,
+                conv_idx=conv_idx,
+                batch_idx=batch_idx,
+            )
+        )
+        for batch_idx, b in enumerate(batches)
+    )
     conv_seed = conversation.get("conversation_seed", {})
     category = conv_seed.get("category", "unknown") if isinstance(conv_seed, dict) else "unknown"
 
@@ -1132,7 +1276,12 @@ async def ingest_conversation(
     total_failed = 0
 
     for batch_idx, batch_turns in enumerate(batches):
-        chunks = batch_to_chunks(batch_turns)
+        chunks = batch_to_chunks(
+            batch_turns,
+            chat_size=chat_size,
+            conv_idx=conv_idx,
+            batch_idx=batch_idx,
+        )
         if not chunks:
             continue
 

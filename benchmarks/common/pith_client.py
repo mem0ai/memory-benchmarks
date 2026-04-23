@@ -154,7 +154,7 @@ class PithClient:
 
     @staticmethod
     def _source_extracted_concepts(
-        messages: list[dict[str, str]],
+        messages: list[dict[str, Any]],
         observation_date: str | None = None,
         timestamp: int | None = None,
     ) -> list[dict[str, Any]]:
@@ -176,6 +176,17 @@ class PithClient:
                     "beam_role": msg.get("role", "user"),
                 },
             }
+            source_metadata = {
+                "beam_source_key": msg.get("beam_source_key"),
+                "beam_source_turn_id": msg.get("beam_source_turn_id"),
+                "beam_source_turn_index": msg.get("beam_source_turn_index"),
+                "beam_source_batch_idx": msg.get("beam_source_batch_idx"),
+                "beam_source_role": msg.get("beam_source_role") or msg.get("role", "user"),
+            }
+            for key, value in source_metadata.items():
+                if value is not None and value != "":
+                    concept["metadata"][key] = value
+                    concept[key] = value
             if observation_date:
                 concept["original_date"] = observation_date
                 concept["metadata"]["benchmark_observation_date"] = observation_date
@@ -185,7 +196,38 @@ class PithClient:
         return concepts
 
     @staticmethod
-    def _chunk_to_exchange(messages: list[dict[str, str]]) -> tuple[str, str]:
+    def _beam_source_identity_from_concept(c: dict[str, Any]) -> dict[str, Any]:
+        """Extract BEAM source identity from concept surfaces and nested payloads."""
+        identity: dict[str, Any] = {}
+        containers: list[dict[str, Any]] = [c]
+        metadata = c.get("metadata")
+        if isinstance(metadata, dict):
+            containers.append(metadata)
+        data = c.get("data")
+        if isinstance(data, dict):
+            containers.append(data)
+            data_metadata = data.get("metadata")
+            if isinstance(data_metadata, dict):
+                containers.append(data_metadata)
+
+        for container in containers:
+            for key in (
+                "beam_source_key",
+                "beam_source_turn_id",
+                "beam_source_turn_index",
+                "beam_source_batch_idx",
+                "beam_source_role",
+                "beam_role",
+            ):
+                value = container.get(key)
+                if value is not None and value != "" and key not in identity:
+                    identity[key] = value
+        if "beam_source_role" not in identity and "beam_role" in identity:
+            identity["beam_source_role"] = identity["beam_role"]
+        return identity
+
+    @staticmethod
+    def _chunk_to_exchange(messages: list[dict[str, Any]]) -> tuple[str, str]:
         """Collapse a BEAM harness chunk into a single learnable exchange."""
         user_parts: list[str] = []
         assistant_parts: list[str] = []
@@ -209,7 +251,7 @@ class PithClient:
 
     async def add(
         self,
-        messages: list[dict[str, str]],
+        messages: list[dict[str, Any]],
         user_id: str,
         observation_date: str | None = None,
         timestamp: int | None = None,
@@ -955,6 +997,7 @@ class PithClient:
                     or c.get("valid_from")
                     or c.get("created_at", "")
                 )
+                source_identity = self._beam_source_identity_from_concept(c)
 
                 if entry is None:
                     entry = {
@@ -965,6 +1008,7 @@ class PithClient:
                         "_variant_labels": {label},
                         "_max_confidence": float(c.get("confidence", 0.0) or 0.0),
                     }
+                    entry.update(source_identity)
                     aggregated[concept_id] = entry
                 else:
                     entry["score"] = max(float(entry.get("score", 0.0) or 0.0), relevance)
@@ -977,27 +1021,38 @@ class PithClient:
                         entry["memory"] = c.get("summary", "")
                     if not entry.get("created_at") and source_created_at:
                         entry["created_at"] = source_created_at
+                    for key, value in source_identity.items():
+                        if not entry.get(key):
+                            entry[key] = value
 
         normalised: list[dict[str, Any]] = []
         for entry in aggregated.values():
             variant_hits = len(entry["_variant_labels"])
             base_score = float(entry.get("score", 0.0) or 0.0)
             final_score = min(1.0, base_score + (0.03 * max(0, variant_hits - 1)))
-            normalised.append(
-                {
-                    "memory": entry.get("memory", ""),
-                    "score": final_score,
-                    "id": entry.get("id", ""),
-                    "created_at": entry.get("created_at", ""),
-                    "score_debug": {
-                        "combined_score": final_score,
-                        "base_score": base_score,
-                        "confidence": entry.get("_max_confidence", 0.0),
-                        "variant_hits": variant_hits,
-                        "variants": sorted(entry["_variant_labels"]),
-                    },
-                }
-            )
+            candidate = {
+                "memory": entry.get("memory", ""),
+                "score": final_score,
+                "id": entry.get("id", ""),
+                "created_at": entry.get("created_at", ""),
+                "score_debug": {
+                    "combined_score": final_score,
+                    "base_score": base_score,
+                    "confidence": entry.get("_max_confidence", 0.0),
+                    "variant_hits": variant_hits,
+                    "variants": sorted(entry["_variant_labels"]),
+                },
+            }
+            for key in (
+                "beam_source_key",
+                "beam_source_turn_id",
+                "beam_source_turn_index",
+                "beam_source_batch_idx",
+                "beam_source_role",
+            ):
+                if entry.get(key) is not None and entry.get(key) != "":
+                    candidate[key] = entry[key]
+            normalised.append(candidate)
 
         normalised.sort(key=lambda x: x.get("score", 0), reverse=True)
         source_set_rerank_debug: dict[str, Any] | None = None

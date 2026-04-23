@@ -13,7 +13,9 @@ from benchmarks.beam.run import (
     _flatten_source_chat_ids,
     audit_pith_benchmark_env,
     audit_pith_benchmark_db,
+    batch_to_chunks,
     collect_expected_observation_dates,
+    compute_source_absence_diagnostics,
     compute_source_diagnostics_summary,
     compute_exact_source_coverage,
     compute_source_rank_diagnostics,
@@ -252,6 +254,10 @@ def test_pith_client_materializes_source_messages_as_client_concepts() -> None:
             {
                 "role": "user",
                 "content": "This exact BEAM source message must be retained for retrieval evidence.",
+                "beam_source_key": "100K_0:turn-1",
+                "beam_source_turn_id": "turn-1",
+                "beam_source_turn_index": 3,
+                "beam_source_batch_idx": 2,
             }
         ],
         observation_date="2024-01-02T03:04:05+00:00",
@@ -265,9 +271,35 @@ def test_pith_client_materializes_source_messages_as_client_concepts() -> None:
     assert concepts[0]["metadata"] == {
         "beam_source_message": True,
         "beam_role": "user",
+        "beam_source_key": "100K_0:turn-1",
+        "beam_source_turn_id": "turn-1",
+        "beam_source_turn_index": 3,
+        "beam_source_batch_idx": 2,
+        "beam_source_role": "user",
         "benchmark_observation_date": "2024-01-02T03:04:05+00:00",
         "benchmark_timestamp": 1704164645,
     }
+    assert concepts[0]["beam_source_key"] == "100K_0:turn-1"
+
+
+def test_batch_to_chunks_preserves_source_identity_with_backward_defaults() -> None:
+    default_chunks = batch_to_chunks(
+        [{"id": "turn-1", "role": "human", "content": "source text"}],
+        chunk_size=5,
+    )
+    assert default_chunks[0][0]["role"] == "user"
+    assert default_chunks[0][0]["beam_source_turn_id"] == "turn-1"
+    assert "beam_source_key" not in default_chunks[0][0]
+
+    keyed_chunks = batch_to_chunks(
+        [{"id": "turn-1", "role": "user", "content": "source text"}],
+        chunk_size=5,
+        chat_size="100K",
+        conv_idx=0,
+        batch_idx=2,
+    )
+    assert keyed_chunks[0][0]["beam_source_key"] == "100K_0:turn-1"
+    assert keyed_chunks[0][0]["beam_source_batch_idx"] == 2
 
 
 def test_pith_search_prefers_benchmark_metadata_date() -> None:
@@ -293,6 +325,84 @@ def test_pith_search_prefers_benchmark_metadata_date() -> None:
     result = asyncio.run(client.search("source?", "beam-user", top_k=5))
 
     assert result["results"][0]["created_at"] == "2024-01-02T03:04:05+00:00"
+
+
+def test_pith_search_preserves_nested_source_identity_metadata() -> None:
+    client = PithClient()
+
+    async def fake_search(_payload, _user_id):
+        return {
+            "activated_concepts": [
+                {
+                    "concept_id": "c1",
+                    "summary": "nested source fact",
+                    "relevance_score": 0.9,
+                    "confidence": 0.85,
+                    "data": {
+                        "metadata": {
+                            "beam_source_key": "100K_0:turn-9",
+                            "beam_source_turn_id": "turn-9",
+                            "beam_source_role": "assistant",
+                        }
+                    },
+                }
+            ]
+        }
+
+    client._conversation_search = fake_search  # type: ignore[method-assign]
+    result = asyncio.run(client.search("source?", "beam-user", top_k=5))
+
+    assert result["results"][0]["beam_source_key"] == "100K_0:turn-9"
+    assert result["results"][0]["beam_source_turn_id"] == "turn-9"
+    assert result["results"][0]["beam_source_role"] == "assistant"
+
+
+def test_pith_search_duplicate_aggregation_preserves_source_identity() -> None:
+    client = PithClient()
+
+    async def fake_search(payload, _user_id):
+        if payload["message"].startswith("source?"):
+            return {
+                "activated_concepts": [
+                    {
+                        "concept_id": "c1",
+                        "summary": "duplicate source fact",
+                        "relevance_score": 0.4,
+                        "confidence": 0.8,
+                    }
+                ]
+            }
+        return {
+            "activated_concepts": [
+                {
+                    "concept_id": "c1",
+                    "summary": "duplicate source fact",
+                    "relevance_score": 0.9,
+                    "confidence": 0.8,
+                    "metadata": {
+                        "beam_source_key": "100K_0:turn-4",
+                        "beam_source_turn_id": "turn-4",
+                    },
+                }
+            ]
+        }
+
+    client._conversation_search = fake_search  # type: ignore[method-assign]
+    result = asyncio.run(
+        client.search(
+            "source?",
+            "beam-user",
+            top_k=5,
+            metadata={
+                "benchmark": "beam",
+                "question_type": "multi_session_reasoning",
+                "source_context_pack": True,
+            },
+        )
+    )
+
+    assert result["results"][0]["beam_source_key"] == "100K_0:turn-4"
+    assert result["results"][0]["beam_source_turn_id"] == "turn-4"
 
 
 def test_pith_search_wires_source_set_assembly_debug() -> None:
@@ -447,6 +557,29 @@ def test_source_set_plan_declares_question_type_relations() -> None:
 
     assert plan.required_relations == ("contradiction_pair", "earlier_later")
     assert plan.budgets["raw"] == 10
+
+
+def test_source_set_atoms_carry_source_identity_into_coverage_debug() -> None:
+    atoms = extract_evidence_atoms(
+        [
+            {
+                "memory": "I completed Alpha on 2024-01-02.",
+                "id": "c1",
+                "score": 0.9,
+                "created_at": "2024-01-02T00:00:00+00:00",
+                "beam_source_key": "100K_0:turn-1",
+                "beam_source_turn_id": "turn-1",
+                "beam_source_role": "user",
+            }
+        ],
+        "What happened with Alpha?",
+    )
+    plan = build_beam_retrieval_plan("What happened with Alpha?", "temporal_reasoning", 10)
+    coverage = compute_all_candidate_coverage(atoms, build_evidence_slots(plan, ("Alpha",)))
+
+    assert atoms[0].source_key == "100K_0:turn-1"
+    assert atoms[0].source_turn_id == "turn-1"
+    assert coverage[0].evidence_features["source_key"] == "100K_0:turn-1"
 
 
 def test_source_set_assembly_promotes_contradiction_pair() -> None:
@@ -1161,6 +1294,37 @@ def test_source_diagnostics_classifies_ranked_below_answer_cutoff() -> None:
     assert diagnostics["cutoffs"]["top_10"]["source_hits"] == 0
     assert diagnostics["cutoffs"]["all"]["source_hits"] == 1
     assert diagnostics["source_ranks"][0]["rank"] == 12
+
+
+def test_source_absence_diagnostics_uses_identity_without_gold_ranking() -> None:
+    diagnostics = compute_source_absence_diagnostics(
+        [
+            {
+                "memory": "paraphrased source fact",
+                "beam_source_key": "100K_0:turn-1",
+                "beam_source_turn_id": "turn-1",
+            },
+            {"memory": "exact source text without identity"},
+        ],
+        [
+            {
+                "source_key": "100K_0:turn-1",
+                "source_id": "turn-1",
+                "snippet": "not present as text",
+            },
+            {
+                "source_key": "100K_0:turn-2",
+                "source_id": "turn-2",
+                "snippet": "exact source text without identity",
+            },
+        ],
+        answer_cutoff=1,
+    )
+
+    assert diagnostics["by_state"] == {
+        "present_in_answer_window": 1,
+        "present_without_source_identity": 1,
+    }
 
 
 def test_source_diagnostics_classifies_partial_and_absent_sources() -> None:

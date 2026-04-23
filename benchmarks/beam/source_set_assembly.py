@@ -94,6 +94,9 @@ class BeamRetrievalPlan:
 class BeamEvidenceAtom:
     candidate_id: str
     candidate_index: int
+    source_key: str
+    source_turn_id: str
+    source_role: str
     dates: tuple[str, ...]
     entities: tuple[str, ...]
     anchors: tuple[str, ...]
@@ -234,6 +237,9 @@ def compute_candidate_coverage(
         "dates": list(atom.dates[:6]),
         "variants": list(atom.variant_labels[:8]),
         "relation_markers": list(atom.relation_markers),
+        "source_key": atom.source_key,
+        "source_turn_id": atom.source_turn_id,
+        "source_role": atom.source_role,
         "source_like_score": round(atom.source_like_score, 4),
     }
     relation_markers = set(atom.relation_markers)
@@ -376,6 +382,9 @@ def extract_evidence_atom(
     return BeamEvidenceAtom(
         candidate_id=str(candidate.get("id", "") or f"candidate-{candidate_index}"),
         candidate_index=candidate_index,
+        source_key=str(candidate.get("beam_source_key", "") or ""),
+        source_turn_id=str(candidate.get("beam_source_turn_id", "") or ""),
+        source_role=str(candidate.get("beam_source_role", "") or ""),
         dates=dates,
         entities=entities,
         anchors=anchors,
@@ -552,6 +561,15 @@ def build_beam_source_set_bundles(
     return bundles
 
 
+def _candidate_trace_identity(candidate: dict[str, Any]) -> dict[str, Any]:
+    payload = {"id": candidate.get("id", "")}
+    for key in ("beam_source_key", "beam_source_turn_id", "beam_source_role"):
+        value = candidate.get(key)
+        if value is not None and value != "":
+            payload[key] = value
+    return payload
+
+
 def compile_beam_answer_context(
     candidates: list[dict[str, Any]],
     bundles: list[BeamSourceSetBundle],
@@ -610,7 +628,7 @@ def compile_beam_answer_context(
         compiler_trace = BeamCompilerTrace(
             selected=tuple(
                 {
-                    "id": candidates[index].get("id", ""),
+                    **_candidate_trace_identity(candidates[index]),
                     "from_rank": index + 1,
                     "reason": "baseline_required_slot_coverage",
                     "marginal_slots": [],
@@ -626,7 +644,7 @@ def compile_beam_answer_context(
             "selected_bundle_ids": [],
             "selected_reasons": [
                 {
-                    "id": candidates[index].get("id", ""),
+                    **_candidate_trace_identity(candidates[index]),
                     "from_rank": index + 1,
                     "to_rank": index + 1,
                     "reason": "baseline_required_slot_coverage",
@@ -677,7 +695,7 @@ def compile_beam_answer_context(
                 selected_bundle_ids.append(bundle.bundle_id)
             selected_trace.append(
                 {
-                    "id": candidates[index].get("id", ""),
+                    **_candidate_trace_identity(candidates[index]),
                     "from_rank": index + 1,
                     "reason": f"bundle_seed:{bundle.bundle_id}",
                     "marginal_slots": sorted(marginal_slots),
@@ -721,7 +739,7 @@ def compile_beam_answer_context(
             selected_bundle_ids.append(bundle_id)
         selected_trace.append(
             {
-                "id": candidates[index].get("id", ""),
+                **_candidate_trace_identity(candidates[index]),
                 "from_rank": index + 1,
                 "reason": reason,
                 "marginal_slots": sorted(marginal_slots),
@@ -742,7 +760,7 @@ def compile_beam_answer_context(
                 selected_reasons[member_index] = f"bundle_member:{bundle.bundle_id}"
                 selected_trace.append(
                     {
-                        "id": candidates[member_index].get("id", ""),
+                        **_candidate_trace_identity(candidates[member_index]),
                         "from_rank": member_index + 1,
                         "reason": f"bundle_member:{bundle.bundle_id}",
                         "marginal_slots": sorted(member_marginal_slots),
@@ -795,7 +813,7 @@ def compile_beam_answer_context(
     ]
     selected_reasons_payload = [
         {
-            "id": candidates[index].get("id", ""),
+            **_candidate_trace_identity(candidates[index]),
             "from_rank": index + 1,
             "to_rank": new_index + 1,
             "reason": selected_reasons.get(index, ""),
@@ -805,7 +823,7 @@ def compile_beam_answer_context(
     ]
     dropped_payload = [
         {
-            "id": candidates[index].get("id", ""),
+            **_candidate_trace_identity(candidates[index]),
             "from_rank": index + 1,
             "slot_ids": list(coverage.slot_ids),
             "reason": "lower_marginal_coverage" if coverage.slot_ids else "no_slot_match",
