@@ -422,6 +422,11 @@ def _bundle_score(
     variants = {variant for atom in atoms for variant in atom.variant_labels}
     anchors = {anchor.lower() for atom in atoms for anchor in atom.anchors}
     relation_markers = {marker for atom in atoms for marker in atom.relation_markers}
+    source_groups = {
+        _source_group_key_from_identity(atom.source_key)
+        for atom in atoms
+        if _source_group_key_from_identity(atom.source_key)
+    }
     shared_entities = set()
     if len(atoms) > 1:
         shared_entities = _overlap(atoms[0].entities, atoms[1].entities)
@@ -435,6 +440,7 @@ def _bundle_score(
     entity_anchor_overlap = min(1.0, (len(shared_entities) + len(anchors)) / 4)
     date_diversity = min(1.0, len(dates) / max(1, min(3, len(atoms))))
     facet_diversity = min(1.0, len(variants) / 3)
+    source_group_coherence = 1.0 if source_groups and len(source_groups) == 1 else 0.0
     max_member_score = max((atom.score for atom in atoms), default=0.0)
     source_like_mean = (
         sum(atom.source_like_score for atom in atoms) / len(atoms) if atoms else 0.0
@@ -445,6 +451,7 @@ def _bundle_score(
         + 0.15 * date_diversity
         + 0.15 * max_member_score
         + 0.10 * facet_diversity
+        + 0.08 * source_group_coherence
         + 0.05 * source_like_mean
     )
     features = {
@@ -453,6 +460,7 @@ def _bundle_score(
         "date_diversity": round(date_diversity, 4),
         "max_member_score": round(max_member_score, 4),
         "facet_diversity": round(facet_diversity, 4),
+        "source_group_coherence": round(source_group_coherence, 4),
         "source_like_mean": round(source_like_mean, 4),
         "dates": sorted(dates),
         "variants": sorted(variants),
@@ -570,6 +578,208 @@ def _candidate_trace_identity(candidate: dict[str, Any]) -> dict[str, Any]:
     return payload
 
 
+def _source_identity_key(candidate: dict[str, Any]) -> str:
+    for key in ("beam_source_key", "beam_source_turn_id"):
+        value = str(candidate.get(key, "") or "")
+        if value:
+            return value
+    return ""
+
+
+def _source_group_key_from_identity(identity: str) -> str:
+    return identity.split(":", 1)[0] if ":" in identity else ""
+
+
+def _source_group_key(candidate: dict[str, Any]) -> str:
+    return _source_group_key_from_identity(str(candidate.get("beam_source_key", "") or ""))
+
+
+def _window_metrics(
+    indexes: list[int],
+    candidates: list[dict[str, Any]],
+    bundles: list[BeamSourceSetBundle],
+    coverage_by_index: dict[int, BeamCandidateCoverage],
+    required_slots: set[str],
+    required_bundle_types: set[str],
+) -> dict[str, Any]:
+    index_set = set(indexes)
+    covered_slots = {
+        slot_id
+        for index in indexes
+        for slot_id in (
+            coverage_by_index.get(index) or BeamCandidateCoverage(index, (), 0.0, {})
+        ).slot_ids
+    }
+    source_identities = {
+        identity
+        for index in indexes
+        if index < len(candidates)
+        for identity in (_source_identity_key(candidates[index]),)
+        if identity
+    }
+    source_groups = {
+        group
+        for index in indexes
+        if index < len(candidates)
+        for group in (_source_group_key(candidates[index]),)
+        if group
+    }
+    required_bundles = [
+        bundle
+        for bundle in bundles
+        if bundle.bundle_type in required_bundle_types
+        and set(bundle.candidate_indexes) <= index_set
+    ]
+    non_singleton_bundles = [
+        bundle
+        for bundle in bundles
+        if bundle.bundle_type != "fallback_singleton"
+        and set(bundle.candidate_indexes) <= index_set
+    ]
+    return {
+        "covered_required_slots": len(required_slots & covered_slots),
+        "covered_slots": sorted(covered_slots),
+        "source_identity_count": len(source_identities),
+        "source_group_count": len(source_groups),
+        "required_relation_bundle_count": len(required_bundles),
+        "non_singleton_bundle_count": len(non_singleton_bundles),
+        "best_required_bundle_score": max((bundle.score for bundle in required_bundles), default=0.0),
+        "best_bundle_score": max((bundle.score for bundle in non_singleton_bundles), default=0.0),
+    }
+
+
+def _build_source_set_challenger(
+    candidates: list[dict[str, Any]],
+    bundles: list[BeamSourceSetBundle],
+    coverage_by_index: dict[int, BeamCandidateCoverage],
+    required_slots: set[str],
+    answer_window: int,
+) -> tuple[list[int], list[str]]:
+    best_indexes: list[int] = []
+    best_reasons: list[str] = []
+    best_value = float("-inf")
+    non_singletons = [bundle for bundle in bundles if bundle.bundle_type != "fallback_singleton"]
+
+    for seed_bundle in non_singletons[:80]:
+        selected: list[int] = []
+        selected_set: set[int] = set()
+        reasons: dict[int, str] = {}
+        covered_slots: set[str] = set()
+        source_identities: set[str] = set()
+        source_groups: set[str] = set()
+
+        def add(index: int, reason: str) -> None:
+            if index in selected_set or len(selected) >= answer_window:
+                return
+            selected.append(index)
+            selected_set.add(index)
+            reasons[index] = reason
+            coverage = coverage_by_index.get(index)
+            if coverage:
+                covered_slots.update(coverage.slot_ids)
+            identity = _source_identity_key(candidates[index])
+            if identity:
+                source_identities.add(identity)
+            group = _source_group_key(candidates[index])
+            if group:
+                source_groups.add(group)
+
+        for index in seed_bundle.candidate_indexes:
+            if index < len(candidates):
+                add(index, f"challenger_seed:{seed_bundle.bundle_id}")
+
+        while len(selected) < answer_window:
+            best_next: tuple[float, int, str] | None = None
+            for index, candidate in enumerate(candidates):
+                if index in selected_set:
+                    continue
+                coverage = coverage_by_index.get(index)
+                slot_ids = set(coverage.slot_ids) if coverage else set()
+                marginal_slots = slot_ids - covered_slots
+                identity = _source_identity_key(candidate)
+                new_identity = bool(identity and identity not in source_identities)
+                group = _source_group_key(candidate)
+                same_source_group = bool(group and group in source_groups)
+                group_known = bool(group)
+                anchor_count = len((coverage.evidence_features.get("anchors") if coverage else []) or [])
+                source_like = float(
+                    (coverage.evidence_features.get("source_like_score") if coverage else 0.0) or 0.0
+                )
+                candidate_score = float(candidate.get("score", 0.0) or 0.0)
+                value = (
+                    100.0 * len(required_slots & marginal_slots)
+                    + 20.0 * len(marginal_slots)
+                    + 18.0 * int(same_source_group)
+                    + 8.0 * int(new_identity and (same_source_group or not source_groups))
+                    + 2.0 * min(anchor_count, 6)
+                    + 3.0 * source_like
+                    + (coverage.coverage_score if coverage else 0.0)
+                    + (0.01 * candidate_score)
+                    - 4.0 * int(bool(source_groups) and group_known and not same_source_group)
+                    - (0.001 * index)
+                )
+                if best_next is None or value > best_next[0]:
+                    reason = "challenger_marginal_coverage"
+                    if new_identity:
+                        reason = "challenger_marginal_source_identity"
+                    best_next = (value, index, reason)
+            if best_next is None:
+                break
+            _value, index, reason = best_next
+            add(index, reason)
+
+        if len(selected) < answer_window:
+            for index in range(len(candidates)):
+                if len(selected) >= answer_window:
+                    break
+                add(index, "challenger_score_fill")
+
+        metrics = _window_metrics(
+            selected,
+            candidates,
+            bundles,
+            coverage_by_index,
+            required_slots,
+            set(),
+        )
+        value = (
+            1000.0 * metrics["covered_required_slots"]
+            + 100.0 * metrics["source_identity_count"]
+            + 10.0 * seed_bundle.score
+            - (0.01 * sum(selected))
+        )
+        if value > best_value:
+            best_value = value
+            best_indexes = selected
+            best_reasons = [reasons.get(index, "") for index in selected]
+
+    return best_indexes, best_reasons
+
+
+def _challenger_beats_baseline(
+    baseline: dict[str, Any],
+    challenger: dict[str, Any],
+) -> bool:
+    if challenger["covered_required_slots"] < baseline["covered_required_slots"]:
+        return False
+    if (
+        challenger["required_relation_bundle_count"] > baseline["required_relation_bundle_count"]
+        and challenger["source_identity_count"] > baseline["source_identity_count"]
+    ):
+        return True
+    if (
+        challenger["required_relation_bundle_count"] >= baseline["required_relation_bundle_count"]
+        and challenger["source_identity_count"] >= max(2, baseline["source_identity_count"] + 1)
+    ):
+        return True
+    if (
+        challenger["source_identity_count"] > baseline["source_identity_count"]
+        and challenger["best_required_bundle_score"] > baseline["best_required_bundle_score"]
+    ):
+        return True
+    return False
+
+
 def compile_beam_answer_context(
     candidates: list[dict[str, Any]],
     bundles: list[BeamSourceSetBundle],
@@ -621,6 +831,104 @@ def compile_beam_answer_context(
     covered_slots: set[str] = set()
 
     if required_slots and required_slots <= baseline_covered_slots:
+        required_bundle_types = set(plan.required_relations)
+        baseline_metrics = _window_metrics(
+            baseline_indexes,
+            candidates,
+            bundles,
+            coverage_by_index,
+            required_slots,
+            required_bundle_types,
+        )
+        challenger_indexes, challenger_reason_labels = _build_source_set_challenger(
+            candidates,
+            bundles,
+            coverage_by_index,
+            required_slots,
+            answer_window,
+        )
+        challenger_metrics = _window_metrics(
+            challenger_indexes[:answer_window],
+            candidates,
+            bundles,
+            coverage_by_index,
+            required_slots,
+            required_bundle_types,
+        )
+        if challenger_indexes and _challenger_beats_baseline(baseline_metrics, challenger_metrics):
+            selected = challenger_indexes[:answer_window]
+            selected_set = set(selected)
+            ordered_indexes = selected + [
+                idx for idx in range(len(candidates)) if idx not in selected_set
+            ]
+            reranked = [candidates[index] for index in ordered_indexes[:return_limit]]
+            selected_reasons_payload = [
+                {
+                    **_candidate_trace_identity(candidates[index]),
+                    "from_rank": index + 1,
+                    "to_rank": new_index + 1,
+                    "reason": challenger_reason_labels[new_index]
+                    if new_index < len(challenger_reason_labels)
+                    else "source_set_challenger",
+                    "slot_ids": list(
+                        (
+                            coverage_by_index.get(index)
+                            or BeamCandidateCoverage(index, (), 0.0, {})
+                        ).slot_ids
+                    ),
+                }
+                for new_index, index in enumerate(selected)
+            ]
+            compiler_trace = BeamCompilerTrace(
+                selected=tuple(
+                    {
+                        **_candidate_trace_identity(candidates[index]),
+                        "from_rank": index + 1,
+                        "reason": selected_reasons_payload[new_index]["reason"],
+                        "marginal_slots": [],
+                        "covered_slots": challenger_metrics["covered_slots"],
+                    }
+                    for new_index, index in enumerate(selected)
+                ),
+                dropped=(),
+                unresolved_slots=(),
+                category_hints=("SOURCE_SET_CHALLENGER_PROMOTED",),
+            )
+            debug = {
+                "selected_bundle_ids": [],
+                "selected_reasons": selected_reasons_payload,
+                "ordered_original_ranks": [index + 1 for index in ordered_indexes[:return_limit]],
+                "fallback_reason": None,
+                "compiler_trace": asdict(compiler_trace),
+                "unresolved_slots": [],
+                "category_hints": ["SOURCE_SET_CHALLENGER_PROMOTED"],
+                "baseline_top_ranks": [index + 1 for index in baseline_indexes],
+                "compiled_top_ranks": [index + 1 for index in ordered_indexes[:answer_window]],
+                "displaced_baseline_ranks": [
+                    index + 1 for index in baseline_indexes if index not in selected_set
+                ],
+                "displaced_high_confidence_count": sum(
+                    1
+                    for index in baseline_indexes
+                    if index not in selected_set
+                    and float(candidates[index].get("score", 0.0) or 0.0) >= 0.7
+                ),
+                "compiler_passthru_reason": None,
+                "slot_overcoverage_candidates": [
+                    index + 1
+                    for index, coverage in coverage_by_index.items()
+                    if len(set(coverage.slot_ids) & required_slots) == len(required_slots)
+                    and index not in baseline_indexes
+                ],
+                "non_regression_guard_triggered": False,
+                "challenger_metrics": {
+                    "baseline": baseline_metrics,
+                    "challenger": challenger_metrics,
+                    "decision": "promoted",
+                },
+            }
+            return reranked, debug
+
         ordered_indexes = baseline_indexes + [
             idx for idx in range(len(candidates)) if idx not in set(baseline_indexes)
         ]
@@ -671,6 +979,11 @@ def compile_beam_answer_context(
                 and index not in baseline_indexes
             ],
             "non_regression_guard_triggered": True,
+            "challenger_metrics": {
+                "baseline": baseline_metrics,
+                "challenger": challenger_metrics,
+                "decision": "baseline_preserved",
+            },
         }
         return reranked, debug
 
@@ -988,6 +1301,7 @@ def assemble_beam_source_set_context(
         "compiler_passthru_reason": compiler_debug["compiler_passthru_reason"],
         "slot_overcoverage_candidates": compiler_debug["slot_overcoverage_candidates"],
         "non_regression_guard_triggered": compiler_debug["non_regression_guard_triggered"],
+        "challenger_metrics": compiler_debug.get("challenger_metrics"),
         "elapsed_ms": round((time.perf_counter() - started) * 1000, 3),
     }
     return reranked, debug

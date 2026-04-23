@@ -667,6 +667,46 @@ def test_source_set_assembly_passthrough_when_baseline_covers_required_slots() -
     assert debug["displaced_baseline_ranks"] == []
 
 
+def test_source_set_challenger_can_override_baseline_passthrough() -> None:
+    candidates = [_candidate(i, ["raw"]) for i in range(12)]
+    candidates[0] = {
+        **_candidate(0, ["target_claim"], "2024-01-01T00:00:00+00:00"),
+        "memory": "I completed the Alpha rollout on 2024-01-01.",
+        "beam_source_key": "100K_0:turn-1",
+    }
+    candidates[1] = {
+        **_candidate(1, ["status_contrast"], "2024-01-03T00:00:00+00:00"),
+        "memory": "I failed the Alpha rollout verification on 2024-01-03.",
+        "beam_source_key": "100K_0:turn-1",
+    }
+    candidates[10] = {
+        **_candidate(10, ["target_claim"], "2024-01-05T00:00:00+00:00"),
+        "memory": "I completed another Alpha rollout follow-up on 2024-01-05.",
+        "beam_source_key": "100K_0:turn-10",
+    }
+    candidates[11] = {
+        **_candidate(11, ["status_contrast"], "2024-01-06T00:00:00+00:00"),
+        "memory": "I failed another Alpha rollout follow-up on 2024-01-06.",
+        "beam_source_key": "100K_0:turn-11",
+    }
+
+    reranked, debug = assemble_beam_source_set_context(
+        candidates,
+        "What happened with the Alpha rollout?",
+        "contradiction_resolution",
+        answer_window=2,
+        return_limit=12,
+    )
+
+    top_ids = {candidate["id"] for candidate in reranked[:2]}
+    assert "c11" in top_ids
+    assert "c1" not in top_ids
+    assert debug["compiler_passthru_reason"] is None
+    assert debug["category_hints"] == ["SOURCE_SET_CHALLENGER_PROMOTED"]
+    assert debug["challenger_metrics"]["decision"] == "promoted"
+    assert debug["challenger_metrics"]["challenger"]["source_identity_count"] == 2
+
+
 def test_source_set_assembly_does_not_temporal_sort_protected_baseline() -> None:
     candidates = [_candidate(i, ["raw"]) for i in range(4)]
     candidates[0] = {
