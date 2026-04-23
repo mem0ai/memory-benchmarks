@@ -40,6 +40,7 @@ from benchmarks.beam.source_set_assembly import (
     extract_evidence_atoms,
     extract_query_anchors,
 )
+from benchmarks.common.mem0_client import format_search_results
 from benchmarks.common.pith_client import PithClient
 
 
@@ -1325,6 +1326,27 @@ def test_source_absence_diagnostics_uses_identity_without_gold_ranking() -> None
         "present_in_answer_window": 1,
         "present_without_source_identity": 1,
     }
+
+
+def test_format_search_results_preserves_source_identity_for_diagnostics() -> None:
+    formatted, _debug = format_search_results(
+        [
+            {
+                "memory": "paraphrased source fact",
+                "score": 0.9,
+                "id": "conv-source",
+                "beam_source_key": "100K_0:turn-1",
+                "beam_source_turn_id": "turn-1",
+                "beam_source_role": "assistant",
+                "metadata": {"beam_source_key": "100K_0:turn-1"},
+            }
+        ]
+    )
+
+    assert formatted[0]["beam_source_key"] == "100K_0:turn-1"
+    assert formatted[0]["beam_source_turn_id"] == "turn-1"
+    assert formatted[0]["beam_source_role"] == "assistant"
+    assert formatted[0]["metadata"]["beam_source_key"] == "100K_0:turn-1"
 
 
 def test_source_diagnostics_classifies_partial_and_absent_sources() -> None:
