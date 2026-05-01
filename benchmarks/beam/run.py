@@ -69,6 +69,11 @@ from benchmarks.common.utils import (
     setup_logging,
 )
 
+from .full_run_telemetry import (
+    validate_full_run_question_inventory,
+    validate_full_run_telemetry_preflight,
+    write_telemetry_artifacts,
+)
 from .prompts import (
     BEAM_JUDGE_SYSTEM_PROMPT,
     BEAM_QUESTION_TYPES,
@@ -1632,7 +1637,9 @@ async def score_question_candidates(
 
         # Generate answer
         gen_prompt = get_beam_answer_generation_prompt(question_text, sliced, top_k=c)
+        answer_started = time.monotonic()
         generated_answer = await answerer.generate(system="", user=gen_prompt)
+        answer_latency_ms = round((time.monotonic() - answer_started) * 1000, 1)
         if "ANSWER:" in generated_answer:
             generated_answer = generated_answer.rsplit("ANSWER:", 1)[-1].strip()
 
@@ -1643,12 +1650,15 @@ async def score_question_candidates(
                 "generated_answer": generated_answer,
                 "memories_evaluated": len(sliced),
                 "nugget_scores": [],
+                "answer_latency_ms": answer_latency_ms,
+                "judge_latency_ms": 0.0,
                 "error": "No rubric nuggets found",
             }
             continue
 
         # Judge each nugget independently
         nugget_scores: list[dict[str, Any]] = []
+        judge_started = time.monotonic()
         for nugget in rubric:
             ns = await judge_single_nugget(question_text, nugget, generated_answer, judge_llm)
             nugget_scores.append({
@@ -1656,6 +1666,7 @@ async def score_question_candidates(
                 "score": ns["score"],
                 "reason": ns["reason"],
             })
+        judge_latency_ms = round((time.monotonic() - judge_started) * 1000, 1)
 
         # Question score = mean of nugget scores
         avg_score = (
@@ -1670,6 +1681,8 @@ async def score_question_candidates(
             "generated_answer": generated_answer,
             "memories_evaluated": len(sliced),
             "nugget_scores": nugget_scores,
+            "answer_latency_ms": answer_latency_ms,
+            "judge_latency_ms": judge_latency_ms,
         }
         if label == source_diagnostics["answer_cutoff"]:
             source_diagnostics["post_score_root_cause"] = _classify_post_score_root_cause(
@@ -1680,12 +1693,17 @@ async def score_question_candidates(
         # Event ordering: additionally compute Kendall tau-b
         if question_type == "event_ordering":
             try:
+                event_ordering_started = time.monotonic()
                 tau_result = await compute_event_ordering_score(
                     question_text,
                     rubric,
                     generated_answer,
                     judge_llm,
                     logger,
+                )
+                cr["event_ordering_latency_ms"] = round(
+                    (time.monotonic() - event_ordering_started) * 1000,
+                    1,
                 )
                 cr["event_ordering"] = tau_result
                 # Combine: average of nugget score and normalized tau-b (mapped to 0-1)
@@ -1971,6 +1989,22 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Allow Pith runs with incomplete benchmark env as diagnostic-only output",
     )
+    parser.add_argument(
+        "--telemetry-level",
+        choices=["off", "summary", "full"],
+        default="summary",
+        help="BEAM telemetry detail level. Full is required for launch preflight.",
+    )
+    parser.add_argument(
+        "--telemetry-output-dir",
+        default=None,
+        help="Directory for BEAM telemetry sidecars. Defaults to --output-dir.",
+    )
+    parser.add_argument(
+        "--require-full-run-telemetry",
+        action="store_true",
+        help="Fail launch readiness unless full BEAM telemetry is configured.",
+    )
     return parser.parse_args()
 
 
@@ -2010,6 +2044,14 @@ def _load_question_id_filter(path: str | None) -> set[str] | None:
 
 async def async_main() -> None:
     args = parse_args()
+    try:
+        validate_full_run_telemetry_preflight(
+            telemetry_level=args.telemetry_level,
+            require_full_run_telemetry=args.require_full_run_telemetry,
+        )
+    except ValueError as exc:
+        print(f"ERROR: {exc}")
+        sys.exit(2)
     logger = setup_logging("beam", debug=args.debug)
 
     cutoffs = parse_cutoffs(args.top_k_cutoffs)
@@ -2042,6 +2084,35 @@ async def async_main() -> None:
 
     # Download dataset
     dataset = download_dataset(chat_sizes, cache_dir, logger)
+    if args.require_full_run_telemetry:
+        strict_total_questions = 0
+        for size in chat_sizes:
+            convs = dataset[size]
+            indices = [i for i in conv_indices if i < len(convs)]
+            for ci in indices:
+                questions = extract_probing_questions(convs[ci])
+                if q_type_filter:
+                    questions = [
+                        q for q in questions if q.get("question_type") in q_type_filter
+                    ]
+                if question_id_filter:
+                    retained = []
+                    for qi, q in enumerate(questions):
+                        question_id = f"{size}_{ci}_q{qi}_{q.get('question_type', 'unknown')}"
+                        if question_id in question_id_filter:
+                            retained.append(q)
+                    questions = retained
+                strict_total_questions += len(questions)
+        try:
+            validate_full_run_question_inventory(
+                total_questions=strict_total_questions,
+                chat_sizes=chat_sizes,
+                conversations=args.conversations,
+                require_full_run_telemetry=args.require_full_run_telemetry,
+            )
+        except ValueError as exc:
+            print(f"ERROR: {exc}")
+            sys.exit(2)
 
     # Init clients
     backend = os.getenv("MEM0_BACKEND", args.backend)
@@ -2461,34 +2532,68 @@ async def async_main() -> None:
         unified_path = os.path.join(
             args.output_dir, f"beam_results_{timestamp}{suffix}.json"
         )
-        save_result_json(
-            unified_path,
-            {
-                "metadata": {
-                    "benchmark": "beam",
-                    "project_name": args.project_name,
-                    "run_id": run_id,
-                    "timestamp": timestamp,
-                    "mode": "predict_only_candidates" if args.predict_only else "scored",
-                    "answerer_model": None if args.predict_only else args.answerer_model,
-                    "judge_model": None if args.predict_only else args.judge_model,
-                    "provider": args.provider,
-                    "judge_provider": None if args.predict_only else judge_provider,
-                    "top_k": args.top_k,
-                    "top_k_cutoffs": [cutoff_label(c) for c in cutoffs],
-                    "chat_sizes": chat_sizes,
-                    "conversations": args.conversations,
-                    "total_questions": len(all_evaluations),
-                    "question_types": q_type_filter or BEAM_QUESTION_TYPES,
-                    "benchmark_protocol": benchmark_protocol,
-                },
-                "source_diagnostics_summary": source_diagnostics_summary,
-                "source_recall_gate_report": benchmark_protocol.get("source_recall_gate"),
-                "metrics_by_cutoff": metrics_by_cutoff,
-                "evaluations": all_evaluations,
-            },
-        )
+        metadata = {
+            "benchmark": "beam",
+            "project_name": args.project_name,
+            "run_id": run_id,
+            "timestamp": timestamp,
+            "mode": "predict_only_candidates" if args.predict_only else "scored",
+            "answerer_model": None if args.predict_only else args.answerer_model,
+            "judge_model": None if args.predict_only else args.judge_model,
+            "provider": args.provider,
+            "judge_provider": None if args.predict_only else judge_provider,
+            "top_k": args.top_k,
+            "top_k_cutoffs": [cutoff_label(c) for c in cutoffs],
+            "chat_sizes": chat_sizes,
+            "conversations": args.conversations,
+            "total_questions": len(all_evaluations),
+            "question_types": q_type_filter or BEAM_QUESTION_TYPES,
+            "benchmark_protocol": benchmark_protocol,
+        }
+        result_payload = {
+            "metadata": metadata,
+            "source_diagnostics_summary": source_diagnostics_summary,
+            "source_recall_gate_report": benchmark_protocol.get("source_recall_gate"),
+            "metrics_by_cutoff": metrics_by_cutoff,
+            "evaluations": all_evaluations,
+        }
+        telemetry_failed = False
+        if args.telemetry_level != "off":
+            telemetry_output_dir = Path(args.telemetry_output_dir or args.output_dir)
+            dataset_path = None
+            if len(chat_sizes) == 1:
+                dataset_path = Path(cache_dir) / f"beam_{chat_sizes[0]}.json"
+            try:
+                telemetry = write_telemetry_artifacts(
+                    evaluations=all_evaluations,
+                    metadata=metadata,
+                    output_dir=telemetry_output_dir,
+                    timestamp=timestamp,
+                    telemetry_level=args.telemetry_level,
+                    unified_result_path=Path(unified_path),
+                    repo_root=Path(__file__).resolve().parents[2],
+                    dataset_path=dataset_path,
+                )
+                result_payload["telemetry_summary"] = telemetry["summary"]
+                result_payload["metadata"]["telemetry_artifacts"] = telemetry["paths"]
+            except Exception as exc:
+                telemetry_failed = True
+                result_payload["telemetry_summary"] = {
+                    "status": "failed",
+                    "telemetry_level": args.telemetry_level,
+                    "error": str(exc),
+                }
+                print(f"WARNING: BEAM telemetry artifact write failed: {exc}")
+        else:
+            result_payload["telemetry_summary"] = {
+                "status": "disabled",
+                "telemetry_level": "off",
+            }
+        save_result_json(unified_path, result_payload)
         print(f"\nResults saved to: {unified_path}")
+        if telemetry_failed and args.require_full_run_telemetry:
+            print("ERROR: full-run telemetry is required but artifact write failed")
+            sys.exit(2)
 
     print(f"\nTotal questions processed: {len(all_evaluations)}")
 
