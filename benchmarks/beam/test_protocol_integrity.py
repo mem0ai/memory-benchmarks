@@ -1470,6 +1470,7 @@ def test_pith_benchmark_env_gate_fails_closed_and_can_waive() -> None:
         "PITH_BENCHMARK_MODE": None,
         "PITH_BENCHMARK_DEDUP_BYPASS": None,
         "PITH_MAX_INSIGHTS_PER_CALL": None,
+        "PITH_SESSION_LEARN_RATE_LIMIT": None,
         "PITH_DB_PATH": "/tmp/pith.db",
     }
     failed = audit_pith_benchmark_env(missing)
@@ -1479,3 +1480,22 @@ def test_pith_benchmark_env_gate_fails_closed_and_can_waive() -> None:
     assert failed["acceptance_eligible"] is False
     assert waived["status"] == "WAIVED_DIAGNOSTIC_ONLY"
     assert waived["acceptance_eligible"] is False
+
+
+def test_pith_benchmark_env_gate_requires_bulk_session_learn_rate_limit() -> None:
+    env = {
+        "PITH_BENCHMARK_MODE": "true",
+        "PITH_BENCHMARK_DEDUP_BYPASS": "true",
+        "PITH_MAX_INSIGHTS_PER_CALL": "7",
+        "PITH_SESSION_LEARN_RATE_LIMIT": "500",
+        "PITH_DB_PATH": "/tmp/pith.db",
+    }
+
+    failed = audit_pith_benchmark_env(env)
+    env["PITH_SESSION_LEARN_RATE_LIMIT"] = "1000"
+    passed = audit_pith_benchmark_env(env)
+
+    assert failed["status"] == "FAILED"
+    assert "PITH_SESSION_LEARN_RATE_LIMIT must be >=1000" in failed["failures"]
+    assert passed["status"] == "PASSED"
+    assert passed["acceptance_eligible"] is True

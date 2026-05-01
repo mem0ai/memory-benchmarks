@@ -103,8 +103,10 @@ REQUIRED_PITH_BENCHMARK_ENV = (
     "PITH_BENCHMARK_MODE",
     "PITH_BENCHMARK_DEDUP_BYPASS",
     "PITH_MAX_INSIGHTS_PER_CALL",
+    "PITH_SESSION_LEARN_RATE_LIMIT",
     "PITH_DB_PATH",
 )
+MIN_PITH_SESSION_LEARN_RATE_LIMIT = 1000
 
 
 # ===============================================================================
@@ -1117,6 +1119,17 @@ def audit_pith_benchmark_env(
 
     if env_snapshot.get("PITH_BENCHMARK_MODE") not in ("true", "1", "True"):
         failures.append("PITH_BENCHMARK_MODE must be true/1")
+
+    rate_limit = env_snapshot.get("PITH_SESSION_LEARN_RATE_LIMIT")
+    try:
+        rate_limit_value = int(str(rate_limit))
+    except (TypeError, ValueError):
+        rate_limit_value = 0
+    if rate_limit_value < MIN_PITH_SESSION_LEARN_RATE_LIMIT:
+        failures.append(
+            "PITH_SESSION_LEARN_RATE_LIMIT must be "
+            f">={MIN_PITH_SESSION_LEARN_RATE_LIMIT}"
+        )
 
     status = "PASSED"
     acceptance_eligible = True
