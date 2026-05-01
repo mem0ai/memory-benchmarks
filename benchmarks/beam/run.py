@@ -2136,6 +2136,7 @@ async def async_main() -> None:
             "PITH_BENCHMARK_MODE": os.getenv("PITH_BENCHMARK_MODE"),
             "PITH_BENCHMARK_DEDUP_BYPASS": os.getenv("PITH_BENCHMARK_DEDUP_BYPASS"),
             "PITH_MAX_INSIGHTS_PER_CALL": os.getenv("PITH_MAX_INSIGHTS_PER_CALL"),
+            "PITH_SESSION_LEARN_RATE_LIMIT": os.getenv("PITH_SESSION_LEARN_RATE_LIMIT"),
             "PITH_DB_PATH": pith_db_path,
         },
     }
