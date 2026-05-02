@@ -77,7 +77,7 @@ def _evaluation(
             "top_10": {
                 "judgment": "PASS" if score >= 0.5 else "FAIL",
                 "score": score,
-                "generated_answer": "Expected fact",
+                "generated_answer": "Expected fact" if score >= 0.5 else "Wrong fact",
                 "memories_evaluated": 10,
                 "nugget_scores": [{"nugget": "Expected fact", "score": score, "reason": "ok"}],
                 "answer_latency_ms": 100.0,
@@ -122,6 +122,114 @@ def test_question_telemetry_labels_answer_synthesis_miss() -> None:
     )
 
     assert row["failure_analysis"]["candidate_failure_label"] == "answer_synthesis_miss"
+
+
+def test_question_telemetry_preserves_answer_and_judge_replay_traces() -> None:
+    evaluation = _evaluation(score=1.0)
+    cutoff = evaluation["cutoff_results"]["top_10"]
+    cutoff["answer_trace"] = {
+        "prompt_version": "beam_answer_generation_v1",
+        "answer_prompt": "prompt",
+        "raw_answer_output": "ANSWER: Expected fact",
+        "postprocessed_answer": "Expected fact",
+        "parse_status": "answer_marker_stripped",
+        "token_usage": {"available": False, "reason": "client_does_not_expose_usage"},
+    }
+    cutoff["nugget_scores"][0]["judge_trace"] = {
+        "prompt_version": "beam_nugget_judge_v1",
+        "judge_prompt": "judge prompt",
+        "raw_judge_output": {"score": 1.0, "reason": "ok"},
+        "parsed_judge_output": {"score": 1.0, "reason": "ok"},
+        "parse_status": "parsed_structured_dict",
+    }
+
+    row = build_question_telemetry(evaluation, telemetry_level="full")
+
+    assert row["answer"]["replay_trace"]["raw_answer_output"] == "ANSWER: Expected fact"
+    assert row["answer"]["replay_trace"]["parse_status"] == "answer_marker_stripped"
+    assert row["judge"]["replay_traces"][0]["judge_prompt"] == "judge prompt"
+
+
+def test_contract_quarantines_empty_answer_and_judge_reason() -> None:
+    evaluation = _evaluation(
+        retrieval_root="COMPLETE_IN_ANSWER_CONTEXT",
+        post_root="COMPLETE_IN_ANSWER_CONTEXT_FAIL",
+        score=0.0,
+    )
+    cutoff = evaluation["cutoff_results"]["top_10"]
+    cutoff["generated_answer"] = ""
+    cutoff["nugget_scores"] = [{"nugget": "Expected fact", "score": 0.0, "reason": ""}]
+
+    row = build_question_telemetry(evaluation, telemetry_level="full")
+
+    assert row["benchmark_contract"]["quarantine_required"] is True
+    assert "EMPTY_GENERATED_ANSWER" in row["benchmark_contract"]["quarantine_reasons"]
+    assert "EMPTY_JUDGE_REASON" in row["benchmark_contract"]["quarantine_reasons"]
+    assert row["failure_analysis"]["candidate_failure_label"] == "benchmark_contract_or_judge_anomaly"
+    assert row["failure_analysis"]["prior_candidate_failure_label"] == "answer_synthesis_miss"
+
+
+def test_contract_quarantines_exact_literal_match_scored_zero() -> None:
+    evaluation = _evaluation(question_type="information_extraction", score=0.0)
+    evaluation["rubric"] = ["LLM response should state: $12.99 per month"]
+    cutoff = evaluation["cutoff_results"]["top_10"]
+    cutoff["generated_answer"] = "$12.99 per month for Canva Pro."
+    cutoff["nugget_scores"] = [
+        {"nugget": "LLM response should state: $12.99 per month", "score": 0.0, "reason": ""}
+    ]
+
+    row = build_question_telemetry(evaluation, telemetry_level="full")
+
+    assert "EXACT_LITERAL_MATCH_SCORED_ZERO" in row["benchmark_contract"]["quarantine_reasons"]
+    assert row["failure_analysis"]["candidate_failure_label"] == "benchmark_contract_or_judge_anomaly"
+
+
+def test_contract_quarantines_rubric_arithmetic_contradiction() -> None:
+    evaluation = _evaluation(question_type="temporal_reasoning", score=0.5)
+    evaluation["rubric"] = [
+        "LLM response should state: 46 days",
+        "LLM response should state: from April 20 till July 5",
+    ]
+    cutoff = evaluation["cutoff_results"]["top_10"]
+    cutoff["generated_answer"] = "76 days, from April 20 till July 5."
+    cutoff["nugget_scores"] = [
+        {"nugget": evaluation["rubric"][0], "score": 0.0, "reason": "wrong"},
+        {"nugget": evaluation["rubric"][1], "score": 1.0, "reason": "ok"},
+    ]
+
+    row = build_question_telemetry(evaluation, telemetry_level="full")
+
+    assert "RUBRIC_ARITHMETIC_CONTRADICTION" in row["benchmark_contract"]["quarantine_reasons"]
+    evidence = row["benchmark_contract"]["evidence"]
+    assert any(item.get("computed_days") == 76 for item in evidence)
+
+
+def test_duplicate_source_ref_is_context_without_hard_quarantine() -> None:
+    evaluation = _evaluation(score=0.0)
+    evaluation["source_diagnostics"]["duplicate_source_refs"] = 1
+
+    row = build_question_telemetry(evaluation, telemetry_level="full")
+
+    assert "DUPLICATE_SOURCE_REF_AMBIGUITY" in row["benchmark_contract"]["quarantine_reasons"]
+    assert row["benchmark_contract"]["quarantine_required"] is False
+    assert row["failure_analysis"]["candidate_failure_label"] == "benchmark_ambiguity"
+
+
+def test_unsupported_expected_answer_is_review_required_quarantine() -> None:
+    evaluation = _evaluation(question_type="knowledge_update", score=0.0)
+    evaluation["rubric"] = ["LLM response should state: May 22"]
+    evaluation["retrieval"]["search_results"][0]["memory"] = "The appointment is scheduled for May 20."
+    cutoff = evaluation["cutoff_results"]["top_10"]
+    cutoff["generated_answer"] = "May 20"
+    cutoff["nugget_scores"] = [
+        {"nugget": "LLM response should state: May 22", "score": 0.0, "reason": "wrong date"}
+    ]
+
+    row = build_question_telemetry(evaluation, telemetry_level="full")
+
+    assert "UNSUPPORTED_EXPECTED_ANSWER" in row["benchmark_contract"]["quarantine_reasons"]
+    assert row["benchmark_contract"]["review_state"] == "review_required"
+    assert row["failure_analysis"]["candidate_failure_label"] == "benchmark_contract_or_judge_anomaly"
 
 
 def test_product_primitive_mapping_all_known_types() -> None:

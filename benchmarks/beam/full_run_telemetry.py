@@ -6,6 +6,7 @@ import copy
 import hashlib
 import json
 import os
+import re
 import subprocess
 import time
 from collections import Counter
@@ -80,7 +81,12 @@ def build_question_telemetry(
     )
     cutoff_label = str(diagnostics.get("answer_cutoff") or _first_cutoff_label(source))
     cutoff_result = _cutoff_result(source, cutoff_label)
-    failure = classify_candidate_failure(source, cutoff_result=cutoff_result)
+    benchmark_contract = build_benchmark_contract(source, cutoff_result=cutoff_result)
+    failure = classify_candidate_failure(
+        source,
+        cutoff_result=cutoff_result,
+        benchmark_contract=benchmark_contract,
+    )
     product_primitive = product_primitive_for_question_type(str(source.get("question_type", "unknown")))
     missing_fields = _missing_fields(source, retrieval, diagnostics, cutoff_result)
     rca_grade = not missing_fields or missing_fields == ["cutoff_results"]
@@ -100,6 +106,7 @@ def build_question_telemetry(
         "assembly": _assembly_trace(diagnostics, retrieval),
         "answer": _answer_trace(cutoff_label, cutoff_result, result_ref),
         "judge": _judge_trace(cutoff_result),
+        "benchmark_contract": benchmark_contract,
         "failure_analysis": {
             **failure,
             "product_primitives": [product_primitive],
@@ -121,6 +128,30 @@ def build_question_telemetry(
 
 
 def classify_candidate_failure(
+    evaluation: dict[str, Any],
+    *,
+    cutoff_result: dict[str, Any] | None = None,
+    benchmark_contract: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    contract = benchmark_contract or build_benchmark_contract(
+        evaluation,
+        cutoff_result=cutoff_result or {},
+    )
+    if contract.get("quarantine_required"):
+        prior = _classify_candidate_failure_core(evaluation, cutoff_result=cutoff_result)
+        failure = _failure(
+            "benchmark_contract_or_judge_anomaly",
+            _quarantine_confidence(contract),
+            "benchmark_contract.quarantine_reasons",
+            str(prior.get("raw_root_cause") or prior.get("candidate_failure_label") or "unknown"),
+        )
+        failure["prior_candidate_failure_label"] = prior.get("candidate_failure_label")
+        failure["quarantine_reasons"] = contract.get("quarantine_reasons", [])
+        return failure
+    return _classify_candidate_failure_core(evaluation, cutoff_result=cutoff_result)
+
+
+def _classify_candidate_failure_core(
     evaluation: dict[str, Any],
     *,
     cutoff_result: dict[str, Any] | None = None,
@@ -156,6 +187,100 @@ def classify_candidate_failure(
     return _failure("unknown", 0.35, "source_diagnostics.retrieval_root_cause", raw_root)
 
 
+def build_benchmark_contract(
+    evaluation: dict[str, Any],
+    *,
+    cutoff_result: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    cutoff_result = cutoff_result or {}
+    reasons: list[str] = []
+    evidence: list[dict[str, Any]] = []
+
+    generated_answer = str(cutoff_result.get("generated_answer", "") or "")
+    if not generated_answer.strip() and not cutoff_result.get("error"):
+        _add_contract_reason(
+            reasons,
+            evidence,
+            "EMPTY_GENERATED_ANSWER",
+            "Generated answer is blank without an explicit cutoff execution error.",
+        )
+
+    nugget_scores = cutoff_result.get("nugget_scores")
+    if not isinstance(nugget_scores, list):
+        nugget_scores = []
+    for idx, item in enumerate(nugget_scores):
+        if not isinstance(item, dict):
+            continue
+        nugget = str(item.get("nugget", "") or "")
+        score = float(item.get("score", 0.0) or 0.0)
+        reason = str(item.get("reason", "") or "")
+        if not reason.strip():
+            _add_contract_reason(
+                reasons,
+                evidence,
+                "EMPTY_JUDGE_REASON",
+                f"Nugget {idx} has blank judge reason with score {score}.",
+                {"nugget_index": idx, "nugget": nugget[:240]},
+            )
+        literal = _extract_required_literal(nugget)
+        if score == 0.0 and literal and _normalized_contains(generated_answer, literal):
+            _add_contract_reason(
+                reasons,
+                evidence,
+                "EXACT_LITERAL_MATCH_SCORED_ZERO",
+                f"Required literal {literal!r} appears in generated answer but nugget score is 0.0.",
+                {"nugget_index": idx, "literal": literal},
+            )
+
+    arithmetic = _rubric_arithmetic_contradictions(evaluation.get("rubric") or [])
+    for item in arithmetic:
+        _add_contract_reason(
+            reasons,
+            evidence,
+            "RUBRIC_ARITHMETIC_CONTRADICTION",
+            item["detail"],
+            item,
+        )
+
+    unsupported = _unsupported_expected_answers(evaluation)
+    for item in unsupported:
+        _add_contract_reason(
+            reasons,
+            evidence,
+            "UNSUPPORTED_EXPECTED_ANSWER",
+            item["detail"],
+            item,
+        )
+
+    duplicate_count = 0
+    diagnostics = evaluation.get("source_diagnostics")
+    if isinstance(diagnostics, dict):
+        duplicate_count = int(diagnostics.get("duplicate_source_refs", 0) or 0)
+    if duplicate_count > 0:
+        _add_contract_reason(
+            reasons,
+            evidence,
+            "DUPLICATE_SOURCE_REF_AMBIGUITY",
+            f"Source diagnostics reports {duplicate_count} duplicate source ref(s).",
+            {"quarantine_context_only": len(reasons) == 0},
+        )
+
+    hard_reasons = {
+        "EMPTY_GENERATED_ANSWER",
+        "EMPTY_JUDGE_REASON",
+        "EXACT_LITERAL_MATCH_SCORED_ZERO",
+        "RUBRIC_ARITHMETIC_CONTRADICTION",
+        "UNSUPPORTED_EXPECTED_ANSWER",
+    }
+    quarantine_required = any(reason in hard_reasons for reason in reasons)
+    return {
+        "quarantine_required": quarantine_required,
+        "quarantine_reasons": reasons,
+        "evidence": evidence,
+        "review_state": "review_required" if reasons else "not_required",
+    }
+
+
 def product_primitive_for_question_type(question_type: str) -> str:
     return _PRODUCT_PRIMITIVES.get(question_type, "unknown")
 
@@ -164,12 +289,16 @@ def build_telemetry_summary(rows: list[dict[str, Any]], *, telemetry_level: str 
     labels: Counter[str] = Counter()
     primitives: Counter[str] = Counter()
     missing: Counter[str] = Counter()
+    quarantine_reasons: Counter[str] = Counter()
     rca_grade_rows = 0
     for row in rows:
         failure = row.get("failure_analysis") if isinstance(row.get("failure_analysis"), dict) else {}
         labels[str(failure.get("candidate_failure_label", "unknown"))] += 1
         for primitive in failure.get("product_primitives", []) or ["unknown"]:
             primitives[str(primitive)] += 1
+        contract = row.get("benchmark_contract") if isinstance(row.get("benchmark_contract"), dict) else {}
+        for reason in contract.get("quarantine_reasons", []) or []:
+            quarantine_reasons[str(reason)] += 1
         completeness = row.get("completeness") if isinstance(row.get("completeness"), dict) else {}
         if completeness.get("rca_grade"):
             rca_grade_rows += 1
@@ -184,6 +313,7 @@ def build_telemetry_summary(rows: list[dict[str, Any]], *, telemetry_level: str 
         "rca_grade_rows": rca_grade_rows,
         "by_candidate_failure_label": dict(sorted(labels.items())),
         "by_product_primitive": dict(sorted(primitives.items())),
+        "by_quarantine_reason": dict(sorted(quarantine_reasons.items())),
         "missing_field_counts": dict(sorted(missing.items())),
     }
 
@@ -307,7 +437,8 @@ def _assembly_trace(diagnostics: dict[str, Any], retrieval: dict[str, Any]) -> d
 
 def _answer_trace(cutoff_label: str, cutoff_result: dict[str, Any], result_ref: str | None) -> dict[str, Any]:
     answer = str(cutoff_result.get("generated_answer", "") or "")
-    return {
+    trace = cutoff_result.get("answer_trace") if isinstance(cutoff_result.get("answer_trace"), dict) else {}
+    payload = {
         "cutoff_label": cutoff_label,
         "judgment": cutoff_result.get("judgment"),
         "score": cutoff_result.get("score"),
@@ -315,17 +446,26 @@ def _answer_trace(cutoff_label: str, cutoff_result: dict[str, Any], result_ref: 
         "generated_answer_chars": len(answer),
         "generated_answer_ref": f"{result_ref}#/cutoff_results/{cutoff_label}/generated_answer" if result_ref else None,
     }
+    if trace:
+        payload["replay_trace"] = copy.deepcopy(trace)
+    return payload
 
 
 def _judge_trace(cutoff_result: dict[str, Any]) -> dict[str, Any]:
     nugget_scores = cutoff_result.get("nugget_scores") if isinstance(cutoff_result.get("nugget_scores"), list) else []
     scores = [item.get("score") for item in nugget_scores if isinstance(item, dict)]
     failed = [idx for idx, score in enumerate(scores) if float(score or 0.0) < 0.5]
+    replay_traces = [
+        copy.deepcopy(item.get("judge_trace"))
+        for item in nugget_scores
+        if isinstance(item, dict) and isinstance(item.get("judge_trace"), dict)
+    ]
     return {
         "nugget_count": len(nugget_scores),
         "failed_nugget_count": len(failed),
         "score_distribution": dict(sorted(Counter(str(score) for score in scores).items())),
         "failed_nugget_indexes": failed,
+        "replay_traces": replay_traces,
         "event_ordering": cutoff_result.get("event_ordering"),
     }
 
@@ -355,6 +495,151 @@ def _failure(label: str, confidence: float, evidence_ref: str, raw_root: str | N
         "evidence_refs": [evidence_ref],
         "raw_root_cause": raw_root or label,
     }
+
+
+def _add_contract_reason(
+    reasons: list[str],
+    evidence: list[dict[str, Any]],
+    reason: str,
+    detail: str,
+    extra: dict[str, Any] | None = None,
+) -> None:
+    if reason not in reasons:
+        reasons.append(reason)
+    item = {"reason": reason, "detail": detail}
+    if extra:
+        item.update(extra)
+    evidence.append(item)
+
+
+def _quarantine_confidence(contract: dict[str, Any]) -> float:
+    reasons = set(contract.get("quarantine_reasons", []) or [])
+    if reasons & {"EXACT_LITERAL_MATCH_SCORED_ZERO", "RUBRIC_ARITHMETIC_CONTRADICTION"}:
+        return 0.82
+    if reasons & {"EMPTY_GENERATED_ANSWER", "EMPTY_JUDGE_REASON"}:
+        return 0.76
+    if reasons:
+        return 0.64
+    return 0.35
+
+
+def _extract_required_literal(nugget: str) -> str:
+    text = nugget.strip()
+    patterns = (
+        r"should state:\s*[\"']?(.+?)[\"']?$",
+        r"should mention:\s*[\"']?(.+?)[\"']?$",
+        r"should include:\s*[\"']?(.+?)[\"']?$",
+        r"states?\s*[\"']([^\"']+)[\"']",
+    )
+    for pattern in patterns:
+        match = re.search(pattern, text, flags=re.IGNORECASE)
+        if match:
+            return match.group(1).strip(" .\"'")
+    if len(text) <= 80 and not re.search(r"\b(avoid|explain|because|between|from)\b", text, re.IGNORECASE):
+        return text.strip(" .\"'")
+    return ""
+
+
+def _normalize_literal(text: str) -> str:
+    return re.sub(r"[^a-z0-9$%.]+", " ", text.lower()).strip()
+
+
+def _normalized_contains(haystack: str, needle: str) -> bool:
+    normalized_needle = _normalize_literal(needle)
+    return bool(normalized_needle) and normalized_needle in _normalize_literal(haystack)
+
+
+_MONTH_NUMBERS = {
+    "january": 1,
+    "february": 2,
+    "march": 3,
+    "april": 4,
+    "may": 5,
+    "june": 6,
+    "july": 7,
+    "august": 8,
+    "september": 9,
+    "october": 10,
+    "november": 11,
+    "december": 12,
+}
+
+
+def _rubric_arithmetic_contradictions(rubric: list[Any]) -> list[dict[str, Any]]:
+    items: list[dict[str, Any]] = []
+    joined = " ".join(str(item) for item in rubric)
+    expected_match = re.search(r"\b(\d{1,4})\s+days?\b", joined, flags=re.IGNORECASE)
+    range_match = re.search(
+        r"\bfrom\s+([A-Za-z]+)\s+(\d{1,2})\s+(?:to|till|until|through)\s+([A-Za-z]+)\s+(\d{1,2})\b",
+        joined,
+        flags=re.IGNORECASE,
+    )
+    if not expected_match or not range_match:
+        return items
+    start_month = _MONTH_NUMBERS.get(range_match.group(1).lower())
+    end_month = _MONTH_NUMBERS.get(range_match.group(3).lower())
+    if not start_month or not end_month:
+        return items
+    try:
+        start = datetime(2024, start_month, int(range_match.group(2)))
+        end = datetime(2024, end_month, int(range_match.group(4)))
+    except ValueError:
+        return items
+    expected_days = int(expected_match.group(1))
+    computed_days = (end - start).days
+    if computed_days != expected_days:
+        items.append(
+            {
+                "detail": (
+                    f"Rubric expects {expected_days} days, but "
+                    f"{range_match.group(0)!r} computes to {computed_days} days."
+                ),
+                "expected_days": expected_days,
+                "computed_days": computed_days,
+                "date_range": range_match.group(0),
+            }
+        )
+    return items
+
+
+def _unsupported_expected_answers(evaluation: dict[str, Any]) -> list[dict[str, Any]]:
+    items: list[dict[str, Any]] = []
+    retrieval = evaluation.get("retrieval") if isinstance(evaluation.get("retrieval"), dict) else {}
+    diagnostics = (
+        evaluation.get("source_diagnostics")
+        if isinstance(evaluation.get("source_diagnostics"), dict)
+        else {}
+    )
+    source_keys = {
+        str(item.get("source_key"))
+        for item in diagnostics.get("source_ranks", []) or []
+        if isinstance(item, dict) and item.get("source_key")
+    }
+    if not source_keys:
+        return items
+    search_results = retrieval.get("search_results") if isinstance(retrieval.get("search_results"), list) else []
+    declared_text = " ".join(
+        str(item.get("memory", "") or "")
+        for item in search_results
+        if isinstance(item, dict)
+        and str(item.get("beam_source_key") or item.get("source_key") or "") in source_keys
+    )
+    if not declared_text.strip():
+        return items
+    for nugget in evaluation.get("rubric") or []:
+        literal = _extract_required_literal(str(nugget))
+        if not literal or len(literal) > 80:
+            continue
+        if not _normalized_contains(declared_text, literal):
+            items.append(
+                {
+                    "detail": f"Required literal {literal!r} was not found in declared source text.",
+                    "literal": literal,
+                    "source_keys": sorted(source_keys),
+                    "review_required": True,
+                }
+            )
+    return items
 
 
 def _first_cutoff_label(evaluation: dict[str, Any]) -> str:

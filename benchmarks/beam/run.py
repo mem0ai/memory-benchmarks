@@ -1430,6 +1430,51 @@ def _clamp_nugget_score(raw_score: float) -> float:
     return 0.0
 
 
+def _trace_token_usage(llm: LLMClient) -> dict[str, Any]:
+    usage = getattr(llm, "last_token_usage", None)
+    if isinstance(usage, dict):
+        return {"available": True, **usage}
+    return {"available": False, "reason": "client_does_not_expose_usage"}
+
+
+def _trace_model(llm: LLMClient) -> str | None:
+    model = getattr(llm, "model", None)
+    return str(model) if model else None
+
+
+def _answer_parse_status(raw_answer: str) -> str:
+    return "answer_marker_stripped" if "ANSWER:" in raw_answer else "answer_marker_absent"
+
+
+def _postprocess_answer(raw_answer: str) -> str:
+    if "ANSWER:" in raw_answer:
+        return raw_answer.rsplit("ANSWER:", 1)[-1].strip()
+    return raw_answer
+
+
+def _answer_window_order(
+    memories: list[Any],
+    original_ranks: dict[int, int],
+) -> list[dict[str, Any]]:
+    window = []
+    for prompt_position, memory in enumerate(memories, start=1):
+        if not isinstance(memory, dict):
+            continue
+        text = str(memory.get("memory", "") or "")
+        window.append(
+            {
+                "prompt_position": prompt_position,
+                "retrieval_rank": original_ranks.get(id(memory)),
+                "beam_source_key": memory.get("beam_source_key") or memory.get("source_key"),
+                "beam_source_turn_id": memory.get("beam_source_turn_id") or memory.get("source_turn_id"),
+                "created_at": memory.get("created_at"),
+                "memory_preview": text[:240],
+                "memory_chars": len(text),
+            }
+        )
+    return window
+
+
 async def judge_single_nugget(
     question: str,
     nugget: str,
@@ -1451,15 +1496,47 @@ async def judge_single_nugget(
             score = _clamp_nugget_score(float(raw.get("score", 0.0)))
         except (ValueError, TypeError):
             score = 0.0
-        return {"score": score, "reason": raw.get("reason", "")}
+        parsed = {"score": score, "reason": raw.get("reason", "")}
+        return {
+            **parsed,
+            "judge_trace": {
+                "prompt_version": "beam_nugget_judge_v1",
+                "judge_prompt": prompt,
+                "raw_judge_output": raw,
+                "parsed_judge_output": parsed,
+                "parse_status": "parsed_structured_dict",
+                "token_usage": _trace_token_usage(judge_llm),
+                "model": _trace_model(judge_llm),
+            },
+        }
 
     # Fallback: look for score in text
     raw_str = str(raw)
     if "1.0" in raw_str:
-        return {"score": 1.0, "reason": raw_str[:200]}
-    if "0.5" in raw_str:
-        return {"score": 0.5, "reason": raw_str[:200]}
-    return {"score": 0.0, "reason": f"Parse error: {raw_str[:200]}"}
+        score = 1.0
+        reason = raw_str[:200]
+        parse_status = "parsed_text_score"
+    elif "0.5" in raw_str:
+        score = 0.5
+        reason = raw_str[:200]
+        parse_status = "parsed_text_score"
+    else:
+        score = 0.0
+        reason = f"Parse error: {raw_str[:200]}"
+        parse_status = "parse_error"
+    return {
+        "score": score,
+        "reason": reason,
+        "judge_trace": {
+            "prompt_version": "beam_nugget_judge_v1",
+            "judge_prompt": prompt,
+            "raw_judge_output": raw_str,
+            "parsed_judge_output": {"score": score, "reason": reason},
+            "parse_status": parse_status,
+            "token_usage": _trace_token_usage(judge_llm),
+            "model": _trace_model(judge_llm),
+        },
+    }
 
 
 # ===============================================================================
@@ -1639,6 +1716,7 @@ async def score_question_candidates(
 
     for c in cutoffs:
         sliced = formatted[:c]
+        original_ranks = {id(item): rank for rank, item in enumerate(sliced, start=1)}
         label = cutoff_label(c)
 
         # Sort memories chronologically (oldest first) before answer generation
@@ -1651,16 +1729,27 @@ async def score_question_candidates(
         # Generate answer
         gen_prompt = get_beam_answer_generation_prompt(question_text, sliced, top_k=c)
         answer_started = time.monotonic()
-        generated_answer = await answerer.generate(system="", user=gen_prompt)
+        raw_generated_answer = await answerer.generate(system="", user=gen_prompt)
         answer_latency_ms = round((time.monotonic() - answer_started) * 1000, 1)
-        if "ANSWER:" in generated_answer:
-            generated_answer = generated_answer.rsplit("ANSWER:", 1)[-1].strip()
+        generated_answer = _postprocess_answer(raw_generated_answer)
+        answer_trace = {
+            "prompt_version": "beam_answer_generation_v1",
+            "answer_prompt": gen_prompt,
+            "answer_window_order": _answer_window_order(sliced, original_ranks),
+            "raw_answer_output": raw_generated_answer,
+            "postprocessed_answer": generated_answer,
+            "parse_status": _answer_parse_status(raw_generated_answer),
+            "token_usage": _trace_token_usage(answerer),
+            "model": _trace_model(answerer),
+            "latency_ms": answer_latency_ms,
+        }
 
         if not rubric:
             cutoff_results[label] = {
                 "judgment": "ERROR",
                 "score": 0.0,
                 "generated_answer": generated_answer,
+                "answer_trace": answer_trace,
                 "memories_evaluated": len(sliced),
                 "nugget_scores": [],
                 "answer_latency_ms": answer_latency_ms,
@@ -1678,6 +1767,7 @@ async def score_question_candidates(
                 "nugget": nugget,
                 "score": ns["score"],
                 "reason": ns["reason"],
+                "judge_trace": ns.get("judge_trace"),
             })
         judge_latency_ms = round((time.monotonic() - judge_started) * 1000, 1)
 
@@ -1692,6 +1782,7 @@ async def score_question_candidates(
             "judgment": "PASS" if avg_score >= 0.5 else "FAIL",
             "score": round(avg_score, 4),
             "generated_answer": generated_answer,
+            "answer_trace": answer_trace,
             "memories_evaluated": len(sliced),
             "nugget_scores": nugget_scores,
             "answer_latency_ms": answer_latency_ms,
