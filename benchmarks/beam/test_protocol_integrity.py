@@ -32,6 +32,7 @@ from benchmarks.beam.replay_source_context_pack import (
     summarize_replay_category_deltas,
 )
 from benchmarks.beam.source_set_assembly import (
+    _challenger_beats_baseline,
     assemble_beam_source_set_context,
     build_evidence_slots,
     build_beam_retrieval_plan,
@@ -266,6 +267,7 @@ def test_pith_client_materializes_source_messages_as_client_concepts() -> None:
     )
 
     assert concepts[0]["summary"].startswith("This exact BEAM source message")
+    assert "[observed:" not in concepts[0]["summary"]
     assert concepts[0]["concept_type"] == "observation"
     assert concepts[0]["signals"] == ["beam_source_message"]
     assert concepts[0]["original_date"] == "2024-01-02T03:04:05+00:00"
@@ -346,6 +348,32 @@ def test_pith_search_preserves_nested_source_identity_metadata() -> None:
                             "beam_source_role": "assistant",
                         }
                     },
+                }
+            ]
+        }
+
+    client._conversation_search = fake_search  # type: ignore[method-assign]
+    result = asyncio.run(client.search("source?", "beam-user", top_k=5))
+
+    assert result["results"][0]["beam_source_key"] == "100K_0:turn-9"
+    assert result["results"][0]["beam_source_turn_id"] == "turn-9"
+    assert result["results"][0]["beam_source_role"] == "assistant"
+
+
+def test_pith_search_recovers_source_identity_from_observed_marker() -> None:
+    client = PithClient()
+
+    async def fake_search(_payload, _user_id):
+        return {
+            "activated_concepts": [
+                {
+                    "concept_id": "c1",
+                    "summary": (
+                        "[observed:100K_0:turn-9 turn=turn-9 role=assistant] "
+                        "source fact"
+                    ),
+                    "relevance_score": 0.9,
+                    "confidence": 0.85,
                 }
             ]
         }
@@ -548,6 +576,224 @@ def test_beam_source_context_facets_are_capped_and_deduped() -> None:
     assert facets[0][0] == "raw"
 
 
+def test_candidate_recall_repair_queries_are_capped_and_triggered_by_gaps() -> None:
+    debug = {
+        "fallback_reason": "NO_BUNDLE_FORMED_FALLBACK",
+        "unresolved_slots": ["event_chain_start", "event_chain_end"],
+        "category_hints": ["SOURCE_SET_INCOMPLETE", "RECALL_DEBT:event_chain_missing"],
+        "bundle_summary": {"by_type": {}},
+    }
+
+    queries = PithClient._beam_candidate_recall_repair_queries(
+        "What order did the Alpha rollout milestones happen in?",
+        "event_ordering",
+        debug,
+    )
+
+    assert 1 <= len(queries) <= 3
+    assert [label for label, _query in queries] == [
+        "repair_event_start",
+        "repair_event_end",
+        "repair_event_date",
+    ]
+    assert all("Alpha" in query or "alpha" in query for _label, query in queries)
+
+
+def test_candidate_recall_repair_does_not_trigger_when_baseline_is_complete() -> None:
+    debug = {
+        "fallback_reason": None,
+        "unresolved_slots": [],
+        "category_hints": ["COMPILER_PASSTHRU_BASELINE_COVERS_REQUIRED_SLOTS"],
+        "compiler_passthru_reason": "COMPILER_PASSTHRU_BASELINE_COVERS_REQUIRED_SLOTS",
+        "bundle_summary": {"by_type": {"contradiction_pair": 1}},
+    }
+
+    assert (
+        PithClient._beam_candidate_recall_repair_trigger_reasons(
+            debug,
+            "contradiction_resolution",
+        )
+        == []
+    )
+    assert (
+        PithClient._beam_candidate_recall_repair_queries(
+            "What happened with the Alpha rollout?",
+            "contradiction_resolution",
+            debug,
+        )
+        == []
+    )
+
+
+def test_candidate_recall_repair_ignores_gold_fields_by_construction() -> None:
+    sources = "\n".join(
+        [
+            inspect.getsource(PithClient._beam_candidate_recall_repair_trigger_reasons),
+            inspect.getsource(PithClient._beam_candidate_recall_repair_queries),
+            inspect.getsource(PithClient._beam_repair_candidate_guard),
+        ]
+    )
+
+    for forbidden in [
+        "source_chat_ids",
+        "source_diagnostics",
+        "expected_source",
+        "rubric",
+        "generated_answer",
+        "judge",
+    ]:
+        assert forbidden not in sources
+
+
+def test_pith_search_runs_one_bounded_candidate_recall_repair_pass() -> None:
+    client = PithClient()
+    calls: list[dict] = []
+
+    async def fake_search(payload, _user_id):
+        calls.append(payload)
+        query = payload["message"].lower()
+        if "completed approved passed" in query:
+            return {
+                "activated_concepts": [
+                    {
+                        "concept_id": "repair-positive",
+                        "summary": "I completed the Alpha rollout on 2024-01-01.",
+                        "relevance_score": 0.88,
+                        "confidence": 0.82,
+                        "original_date": "2024-01-01T00:00:00+00:00",
+                        "metadata": {
+                            "beam_source_key": "100K_0:turn-positive",
+                            "beam_source_turn_id": "turn-positive",
+                        },
+                    }
+                ]
+            }
+        if "failed blocked rejected" in query:
+            return {
+                "activated_concepts": [
+                    {
+                        "concept_id": "repair-negative",
+                        "summary": "I failed the Alpha rollout verification on 2024-01-03.",
+                        "relevance_score": 0.87,
+                        "confidence": 0.82,
+                        "original_date": "2024-01-03T00:00:00+00:00",
+                        "metadata": {
+                            "beam_source_key": "100K_0:turn-negative",
+                            "beam_source_turn_id": "turn-negative",
+                        },
+                    }
+                ]
+            }
+        if "later update" in query:
+            return {"activated_concepts": []}
+        return {
+            "activated_concepts": [
+                {
+                    "concept_id": "initial-irrelevant",
+                    "summary": "A generic Beta note without the target evidence.",
+                    "relevance_score": 0.8,
+                    "confidence": 0.7,
+                }
+            ]
+        }
+
+    client._conversation_search = fake_search  # type: ignore[method-assign]
+    result = asyncio.run(
+        client.search(
+            "What happened with the Alpha rollout?",
+            "beam-user",
+            top_k=10,
+            metadata={
+                "benchmark": "beam",
+                "question_type": "contradiction_resolution",
+                "source_set_assembly": True,
+                "answer_window": 10,
+            },
+        )
+    )
+
+    repair_debug = result["query_debug"]["candidate_recall_repair"]
+    assert repair_debug["triggered"] is True
+    assert repair_debug["repair_query_count"] == 3
+    assert repair_debug["repair_candidate_count"] == 2
+    assert repair_debug["new_candidate_count"] == 2
+    assert all(call["max_concepts"] == 12 for call in calls[-3:])
+    assert sum(1 for call in calls if "repair" in call["message"].lower()) == 0
+    top_ids = {candidate["id"] for candidate in result["results"][:10]}
+    assert {"repair-positive", "repair-negative"}.issubset(top_ids)
+    repair_candidates = [
+        candidate
+        for candidate in result["results"]
+        if candidate["id"].startswith("repair-")
+    ]
+    assert all(
+        candidate["score_debug"]["candidate_recall_repair"]["guarded"]
+        for candidate in repair_candidates
+    )
+
+
+def test_pith_search_preserves_pass_complete_without_repair() -> None:
+    client = PithClient()
+    calls: list[dict] = []
+
+    async def fake_search(payload, _user_id):
+        calls.append(payload)
+        if payload["message"] == "What happened with the Alpha rollout?":
+            return {
+                "activated_concepts": [
+                    {
+                        "concept_id": "initial-positive",
+                        "summary": "I completed the Alpha rollout on 2024-01-01.",
+                        "relevance_score": 0.9,
+                        "confidence": 0.85,
+                        "original_date": "2024-01-01T00:00:00+00:00",
+                        "metadata": {
+                            "beam_source_key": "100K_0:turn-alpha",
+                            "beam_source_turn_id": "turn-alpha",
+                        },
+                    },
+                    {
+                        "concept_id": "initial-negative",
+                        "summary": "I failed the Alpha rollout verification on 2024-01-03.",
+                        "relevance_score": 0.89,
+                        "confidence": 0.85,
+                        "original_date": "2024-01-03T00:00:00+00:00",
+                        "metadata": {
+                            "beam_source_key": "100K_0:turn-alpha",
+                            "beam_source_turn_id": "turn-alpha",
+                        },
+                    },
+                ]
+            }
+        return {"activated_concepts": []}
+
+    client._conversation_search = fake_search  # type: ignore[method-assign]
+    result = asyncio.run(
+        client.search(
+            "What happened with the Alpha rollout?",
+            "beam-user",
+            top_k=10,
+            metadata={
+                "benchmark": "beam",
+                "question_type": "contradiction_resolution",
+                "source_set_assembly": True,
+                "answer_window": 2,
+            },
+        )
+    )
+
+    assert result["query_debug"]["candidate_recall_repair"]["triggered"] is False
+    assert all(
+        variant.get("phase") != "candidate_recall_repair"
+        for variant in result["query_debug"]["variants"]
+    )
+    assert [candidate["id"] for candidate in result["results"][:2]] == [
+        "initial-positive",
+        "initial-negative",
+    ]
+    assert len(calls) == 4
+
+
 def test_source_set_plan_declares_question_type_relations() -> None:
     plan = build_beam_retrieval_plan(
         "Did alpha pass or fail?",
@@ -705,6 +951,25 @@ def test_source_set_challenger_can_override_baseline_passthrough() -> None:
     assert debug["category_hints"] == ["SOURCE_SET_CHALLENGER_PROMOTED"]
     assert debug["challenger_metrics"]["decision"] == "promoted"
     assert debug["challenger_metrics"]["challenger"]["source_identity_count"] == 2
+
+
+def test_source_set_challenger_does_not_collapse_source_group_diversity() -> None:
+    baseline = {
+        "covered_required_slots": 2,
+        "required_relation_bundle_count": 1,
+        "source_identity_count": 3,
+        "source_group_count": 3,
+        "best_required_bundle_score": 0.6,
+    }
+    challenger = {
+        "covered_required_slots": 2,
+        "required_relation_bundle_count": 2,
+        "source_identity_count": 6,
+        "source_group_count": 1,
+        "best_required_bundle_score": 0.95,
+    }
+
+    assert _challenger_beats_baseline(baseline, challenger) is False
 
 
 def test_source_set_assembly_does_not_temporal_sort_protected_baseline() -> None:

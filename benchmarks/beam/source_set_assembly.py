@@ -762,6 +762,14 @@ def _challenger_beats_baseline(
 ) -> bool:
     if challenger["covered_required_slots"] < baseline["covered_required_slots"]:
         return False
+    baseline_source_groups = int(baseline.get("source_group_count", 0) or 0)
+    challenger_source_groups = int(challenger.get("source_group_count", 0) or 0)
+    if (
+        baseline_source_groups > 1
+        and 0 < challenger_source_groups < baseline_source_groups
+        and challenger["covered_required_slots"] == baseline["covered_required_slots"]
+    ):
+        return False
     if (
         challenger["required_relation_bundle_count"] > baseline["required_relation_bundle_count"]
         and challenger["source_identity_count"] > baseline["source_identity_count"]

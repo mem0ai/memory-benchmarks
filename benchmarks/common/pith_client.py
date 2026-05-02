@@ -66,6 +66,9 @@ _BEAM_ENDPOINT_STOPWORDS = _BEAM_CONTEXT_STOPWORDS | frozenset(
         "were",
     }
 )
+_BEAM_RECALL_REPAIR_MAX_QUERIES = 3
+_BEAM_RECALL_REPAIR_TOP_K = 12
+_BEAM_RECALL_REPAIR_RRF_K = 60
 
 
 class PithClient:
@@ -164,6 +167,9 @@ class PithClient:
             content = (msg.get("content") or "").strip()
             if len(content) < 30:
                 continue
+            source_key = msg.get("beam_source_key")
+            source_turn_id = msg.get("beam_source_turn_id")
+            source_role = msg.get("beam_source_role") or msg.get("role", "user")
             concept: dict[str, Any] = {
                 "summary": content[:500],
                 "confidence": 0.85,
@@ -177,11 +183,11 @@ class PithClient:
                 },
             }
             source_metadata = {
-                "beam_source_key": msg.get("beam_source_key"),
-                "beam_source_turn_id": msg.get("beam_source_turn_id"),
+                "beam_source_key": source_key,
+                "beam_source_turn_id": source_turn_id,
                 "beam_source_turn_index": msg.get("beam_source_turn_index"),
                 "beam_source_batch_idx": msg.get("beam_source_batch_idx"),
-                "beam_source_role": msg.get("beam_source_role") or msg.get("role", "user"),
+                "beam_source_role": source_role,
             }
             for key, value in source_metadata.items():
                 if value is not None and value != "":
@@ -224,6 +230,25 @@ class PithClient:
                     identity[key] = value
         if "beam_source_role" not in identity and "beam_role" in identity:
             identity["beam_source_role"] = identity["beam_role"]
+        if not identity:
+            data_summary = data.get("summary") if isinstance(data, dict) else None
+            for text in (c.get("summary"), data_summary):
+                if not isinstance(text, str):
+                    continue
+                match = re.search(
+                    r"\[observed:(?P<source_key>[^\]\s]+)"
+                    r"(?:\s+turn=(?P<turn_id>[^\]\s]+))?"
+                    r"(?:\s+role=(?P<role>[^\]\s]+))?\]",
+                    text,
+                )
+                if not match:
+                    continue
+                identity["beam_source_key"] = match.group("source_key")
+                if match.group("turn_id"):
+                    identity["beam_source_turn_id"] = match.group("turn_id")
+                if match.group("role"):
+                    identity["beam_source_role"] = match.group("role")
+                break
         return identity
 
     @staticmethod
@@ -497,6 +522,138 @@ class PithClient:
             seen.add(normalised)
             deduped.append((label, facet))
         return deduped[:_BEAM_CONTEXT_MAX_FACETS]
+
+    @staticmethod
+    def _beam_candidate_recall_repair_trigger_reasons(
+        assembly_debug: dict[str, Any],
+        question_type: str,
+    ) -> list[str]:
+        """Decide whether serving-visible source-set diagnostics justify one repair pass."""
+        reasons: list[str] = []
+        category_hints = set(assembly_debug.get("category_hints") or [])
+        unresolved_slots = list(
+            assembly_debug.get("unresolved_slots")
+            or (assembly_debug.get("compiler_trace") or {}).get("unresolved_slots")
+            or []
+        )
+        fallback_reason = assembly_debug.get("fallback_reason")
+        bundle_by_type = (assembly_debug.get("bundle_summary") or {}).get("by_type") or {}
+        top_bundles = (assembly_debug.get("bundle_summary") or {}).get("top_bundles") or []
+        top_coherence = [
+            float((bundle.get("coverage_features") or {}).get("source_group_coherence", 0.0) or 0.0)
+            for bundle in top_bundles
+            if isinstance(bundle, dict)
+        ]
+        has_source_group_coherence = bool(top_coherence and max(top_coherence) > 0.0)
+
+        if (
+            assembly_debug.get("compiler_passthru_reason")
+            == "COMPILER_PASSTHRU_BASELINE_COVERS_REQUIRED_SLOTS"
+            and has_source_group_coherence
+        ):
+            return []
+        if "SOURCE_SET_CHALLENGER_PROMOTED" in category_hints and not unresolved_slots:
+            return []
+        if top_bundles and not has_source_group_coherence:
+            reasons.append("no_source_group_coherence")
+        if unresolved_slots:
+            reasons.append("unresolved_required_slots")
+        if fallback_reason in {"NO_CANDIDATES", "NO_BUNDLE_FORMED_FALLBACK"}:
+            reasons.append(str(fallback_reason).lower())
+        if any(str(hint).startswith("RECALL_DEBT") for hint in category_hints):
+            reasons.append("recall_debt_hint")
+        if "SOURCE_SET_INCOMPLETE" in category_hints:
+            reasons.append("source_set_incomplete")
+        if question_type == "event_ordering" and not bundle_by_type.get("ordered_event_chain"):
+            reasons.append("no_event_chain_bundle")
+        if question_type == "contradiction_resolution" and not bundle_by_type.get("contradiction_pair"):
+            reasons.append("no_contradiction_pair_bundle")
+        if question_type == "multi_session_reasoning" and not bundle_by_type.get("cross_session_bridge"):
+            reasons.append("no_cross_session_bridge_bundle")
+        if question_type == "temporal_reasoning" and not bundle_by_type.get("temporal_anchor_set"):
+            reasons.append("no_temporal_anchor_bundle")
+        return list(dict.fromkeys(reasons))
+
+    @staticmethod
+    def _beam_candidate_recall_repair_queries(
+        query: str,
+        question_type: str,
+        assembly_debug: dict[str, Any],
+    ) -> list[tuple[str, str]]:
+        """Build deterministic repair queries from query anchors and first-pass gaps only."""
+        reasons = PithClient._beam_candidate_recall_repair_trigger_reasons(
+            assembly_debug,
+            question_type,
+        )
+        clean_query = " ".join((query or "").split())
+        if not reasons or not clean_query:
+            return []
+        anchors = PithClient._beam_extract_query_anchors(clean_query)
+        anchor_values = (
+            anchors["code"] + anchors["path"] + anchors["date"] + anchors["terms"]
+        )[:8]
+        target = " ".join(anchor_values)
+        if not target:
+            return []
+
+        templates = {
+            "contradiction_resolution": [
+                ("repair_positive", f"Find completed approved passed evidence about {target}"),
+                ("repair_negative", f"Find failed blocked rejected evidence about {target}"),
+                ("repair_update", f"Find later update or resolution evidence about {target}"),
+            ],
+            "event_ordering": [
+                ("repair_event_start", f"Find start began initial chronological evidence about {target}"),
+                ("repair_event_end", f"Find completed finished shipped chronological evidence about {target}"),
+                ("repair_event_date", f"Find dated deployment release milestone evidence about {target}"),
+            ],
+            "multi_session_reasoning": [
+                ("repair_bridge", f"Find bridge supporting fact across sessions about {target}"),
+                ("repair_update", f"Find prior later update evidence about {target}"),
+                ("repair_session", f"Find separate session fact evidence about {target}"),
+            ],
+            "temporal_reasoning": [
+                ("repair_earlier", f"Find earlier started initial state evidence about {target}"),
+                ("repair_later", f"Find later completed final state evidence about {target}"),
+                ("repair_date", f"Find explicit date time anchor evidence about {target}"),
+            ],
+        }.get(question_type, [("repair_source", f"Find direct source evidence about {target}")])
+
+        deduped: list[tuple[str, str]] = []
+        seen: set[str] = set()
+        for label, repair_query in templates:
+            normalised = repair_query.strip().lower()
+            if normalised and normalised not in seen:
+                seen.add(normalised)
+                deduped.append((label, repair_query))
+            if len(deduped) >= _BEAM_RECALL_REPAIR_MAX_QUERIES:
+                break
+        return deduped
+
+    @staticmethod
+    def _beam_repair_candidate_guard(candidate: dict[str, Any], query: str) -> dict[str, Any]:
+        """Guard repair-pass promotions with serving-visible anchor/source signals."""
+        anchors = PithClient._beam_extract_query_anchors(query)
+        features = PithClient._beam_context_candidate_features(candidate, anchors)
+        has_source_identity = bool(
+            candidate.get("beam_source_key") or candidate.get("beam_source_turn_id")
+        )
+        guarded = bool(
+            features["anchor_hits"]
+            and (
+                has_source_identity
+                or features["source_marker_source"]
+                or features["first_person_source"]
+                or features["date_key"]
+            )
+        )
+        return {
+            "guarded": guarded,
+            "anchor_hits": features["anchor_hits"][:5],
+            "has_source_identity": has_source_identity,
+            "date_key": features["date_key"],
+            "source_like_score": features["source_like_score"],
+        }
 
     @staticmethod
     def _beam_observational_signals(memory: str) -> tuple[bool, bool]:
@@ -957,6 +1114,127 @@ class PithClient:
         aggregated: dict[str, dict[str, Any]] = {}
         variant_debug: list[dict[str, Any]] = []
 
+        def add_concept_to_aggregate(
+            concept: dict[str, Any],
+            label: str,
+            rank: int,
+            phase: str,
+        ) -> bool:
+            if not isinstance(concept, dict):
+                return False
+            concept_id = concept.get("concept_id") or f"{label}:{concept.get('summary', '')[:80]}"
+            is_new = concept_id not in aggregated
+            entry = aggregated.get(concept_id)
+            relevance = float(concept.get("relevance_score", 0.0) or 0.0)
+            metadata_obj = concept.get("metadata") if isinstance(concept.get("metadata"), dict) else {}
+            data_obj = concept.get("data") if isinstance(concept.get("data"), dict) else {}
+            data_metadata = (
+                data_obj.get("metadata") if isinstance(data_obj.get("metadata"), dict) else {}
+            )
+            source_created_at = (
+                concept.get("original_date")
+                or metadata_obj.get("benchmark_observation_date")
+                or data_obj.get("original_date")
+                or data_obj.get("benchmark_observation_date")
+                or data_metadata.get("benchmark_observation_date")
+                or concept.get("valid_from")
+                or concept.get("created_at", "")
+            )
+            source_identity = self._beam_source_identity_from_concept(concept)
+
+            if entry is None:
+                entry = {
+                    "memory": concept.get("summary", ""),
+                    "score": relevance,
+                    "id": concept.get("concept_id", ""),
+                    "created_at": source_created_at,
+                    "_variant_labels": {label},
+                    "_max_confidence": float(concept.get("confidence", 0.0) or 0.0),
+                    "_initial_ranks": [],
+                    "_repair_ranks": [],
+                    "_repair_labels": set(),
+                }
+                entry.update(source_identity)
+                aggregated[concept_id] = entry
+            else:
+                entry["score"] = max(float(entry.get("score", 0.0) or 0.0), relevance)
+                entry["_variant_labels"].add(label)
+                entry["_max_confidence"] = max(
+                    float(entry.get("_max_confidence", 0.0) or 0.0),
+                    float(concept.get("confidence", 0.0) or 0.0),
+                )
+                if not entry.get("memory") and concept.get("summary"):
+                    entry["memory"] = concept.get("summary", "")
+                if not entry.get("created_at") and source_created_at:
+                    entry["created_at"] = source_created_at
+                for key, value in source_identity.items():
+                    if not entry.get(key):
+                        entry[key] = value
+            if phase == "repair":
+                entry["_repair_ranks"].append(rank)
+                entry["_repair_labels"].add(label)
+            else:
+                entry["_initial_ranks"].append(rank)
+            return is_new
+
+        def build_normalised_candidates() -> list[dict[str, Any]]:
+            normalised_candidates: list[dict[str, Any]] = []
+            for entry in aggregated.values():
+                variant_hits = len(entry["_variant_labels"])
+                base_score = float(entry.get("score", 0.0) or 0.0)
+                initial_rrf = sum(
+                    1.0 / (_BEAM_RECALL_REPAIR_RRF_K + rank)
+                    for rank in set(entry.get("_initial_ranks") or [])
+                )
+                repair_rrf = sum(
+                    1.0 / (_BEAM_RECALL_REPAIR_RRF_K + rank)
+                    for rank in set(entry.get("_repair_ranks") or [])
+                )
+                final_score = min(
+                    1.0,
+                    base_score
+                    + (0.03 * max(0, variant_hits - 1))
+                    + (0.20 * initial_rrf)
+                    + (0.55 * repair_rrf),
+                )
+                candidate = {
+                    "memory": entry.get("memory", ""),
+                    "score": final_score,
+                    "id": entry.get("id", ""),
+                    "created_at": entry.get("created_at", ""),
+                    "score_debug": {
+                        "combined_score": final_score,
+                        "base_score": base_score,
+                        "confidence": entry.get("_max_confidence", 0.0),
+                        "variant_hits": variant_hits,
+                        "variants": sorted(entry["_variant_labels"]),
+                    },
+                }
+                for key in (
+                    "beam_source_key",
+                    "beam_source_turn_id",
+                    "beam_source_turn_index",
+                    "beam_source_batch_idx",
+                    "beam_source_role",
+                ):
+                    if entry.get(key) is not None and entry.get(key) != "":
+                        candidate[key] = entry[key]
+                if entry.get("_repair_ranks"):
+                    guard = self._beam_repair_candidate_guard(candidate, query)
+                    candidate["score_debug"]["candidate_recall_repair"] = {
+                        "repair_ranks": sorted(set(entry["_repair_ranks"])),
+                        "repair_labels": sorted(entry["_repair_labels"]),
+                        "rrf_score": round(repair_rrf, 6),
+                        **guard,
+                    }
+                    if not guard["guarded"]:
+                        candidate["score"] = min(candidate["score"], base_score)
+                        candidate["score_debug"]["combined_score"] = candidate["score"]
+                normalised_candidates.append(candidate)
+
+            normalised_candidates.sort(key=lambda x: x.get("score", 0), reverse=True)
+            return normalised_candidates
+
         for label, variant_query in variants:
             payload = {
                 "message": variant_query,
@@ -977,87 +1255,14 @@ class PithClient:
                 }
             )
 
-            for c in concepts:
-                if not isinstance(c, dict):
-                    continue
-                concept_id = c.get("concept_id") or f"{label}:{c.get('summary', '')[:80]}"
-                entry = aggregated.get(concept_id)
-                relevance = float(c.get("relevance_score", 0.0) or 0.0)
-                metadata_obj = c.get("metadata") if isinstance(c.get("metadata"), dict) else {}
-                data_obj = c.get("data") if isinstance(c.get("data"), dict) else {}
-                data_metadata = (
-                    data_obj.get("metadata") if isinstance(data_obj.get("metadata"), dict) else {}
-                )
-                source_created_at = (
-                    c.get("original_date")
-                    or metadata_obj.get("benchmark_observation_date")
-                    or data_obj.get("original_date")
-                    or data_obj.get("benchmark_observation_date")
-                    or data_metadata.get("benchmark_observation_date")
-                    or c.get("valid_from")
-                    or c.get("created_at", "")
-                )
-                source_identity = self._beam_source_identity_from_concept(c)
+            for rank, c in enumerate(concepts, start=1):
+                add_concept_to_aggregate(c, label, rank, "initial")
 
-                if entry is None:
-                    entry = {
-                        "memory": c.get("summary", ""),
-                        "score": relevance,
-                        "id": c.get("concept_id", ""),
-                        "created_at": source_created_at,
-                        "_variant_labels": {label},
-                        "_max_confidence": float(c.get("confidence", 0.0) or 0.0),
-                    }
-                    entry.update(source_identity)
-                    aggregated[concept_id] = entry
-                else:
-                    entry["score"] = max(float(entry.get("score", 0.0) or 0.0), relevance)
-                    entry["_variant_labels"].add(label)
-                    entry["_max_confidence"] = max(
-                        float(entry.get("_max_confidence", 0.0) or 0.0),
-                        float(c.get("confidence", 0.0) or 0.0),
-                    )
-                    if not entry.get("memory") and c.get("summary"):
-                        entry["memory"] = c.get("summary", "")
-                    if not entry.get("created_at") and source_created_at:
-                        entry["created_at"] = source_created_at
-                    for key, value in source_identity.items():
-                        if not entry.get(key):
-                            entry[key] = value
-
-        normalised: list[dict[str, Any]] = []
-        for entry in aggregated.values():
-            variant_hits = len(entry["_variant_labels"])
-            base_score = float(entry.get("score", 0.0) or 0.0)
-            final_score = min(1.0, base_score + (0.03 * max(0, variant_hits - 1)))
-            candidate = {
-                "memory": entry.get("memory", ""),
-                "score": final_score,
-                "id": entry.get("id", ""),
-                "created_at": entry.get("created_at", ""),
-                "score_debug": {
-                    "combined_score": final_score,
-                    "base_score": base_score,
-                    "confidence": entry.get("_max_confidence", 0.0),
-                    "variant_hits": variant_hits,
-                    "variants": sorted(entry["_variant_labels"]),
-                },
-            }
-            for key in (
-                "beam_source_key",
-                "beam_source_turn_id",
-                "beam_source_turn_index",
-                "beam_source_batch_idx",
-                "beam_source_role",
-            ):
-                if entry.get(key) is not None and entry.get(key) != "":
-                    candidate[key] = entry[key]
-            normalised.append(candidate)
-
-        normalised.sort(key=lambda x: x.get("score", 0), reverse=True)
+        normalised = build_normalised_candidates()
         source_set_rerank_debug: dict[str, Any] | None = None
         source_context_pack_debug: dict[str, Any] | None = None
         source_set_assembly_debug: dict[str, Any] | None = None
+        candidate_recall_repair_debug: dict[str, Any] | None = None
         if source_set_assembly and (metadata or {}).get("benchmark") == "beam" and include_verbatim:
             answer_window = int((metadata or {}).get("answer_window") or 10)
             normalised, source_set_assembly_debug = assemble_beam_source_set_context(
@@ -1068,6 +1273,73 @@ class PithClient:
                 max(top_k, 24),
                 facets=variants,
             )
+            first_pass_assembly_debug = source_set_assembly_debug
+            repair_queries = self._beam_candidate_recall_repair_queries(
+                query,
+                question_type,
+                first_pass_assembly_debug,
+            )
+            candidate_recall_repair_debug = {
+                "enabled": True,
+                "triggered": bool(repair_queries),
+                "trigger_reasons": self._beam_candidate_recall_repair_trigger_reasons(
+                    source_set_assembly_debug,
+                    question_type,
+                ),
+                "repair_query_count": len(repair_queries),
+                "repair_candidate_count": 0,
+                "new_candidate_count": 0,
+                "fusion": "rrf_guarded",
+                "used_gold": False,
+                "queries": [],
+            }
+            if repair_queries:
+                for label, repair_query in repair_queries:
+                    payload = {
+                        "message": repair_query,
+                        "max_concepts": _BEAM_RECALL_REPAIR_TOP_K,
+                        "agent_id": user_id,
+                        "scope": "agent",
+                        "include_verbatim": include_verbatim,
+                        "model_id": "beam-pith-adapter",
+                        "platform_hint": "memory-benchmarks",
+                    }
+                    data = await self._conversation_search(payload, user_id)
+                    concepts = data.get("activated_concepts", []) if isinstance(data, dict) else []
+                    candidate_recall_repair_debug["repair_candidate_count"] += len(concepts)
+                    candidate_recall_repair_debug["queries"].append(
+                        {
+                            "label": label,
+                            "query": repair_query,
+                            "result_count": len(concepts),
+                        }
+                    )
+                    variant_debug.append(
+                        {
+                            "label": label,
+                            "query": repair_query,
+                            "result_count": len(concepts),
+                            "phase": "candidate_recall_repair",
+                        }
+                    )
+                    for rank, c in enumerate(concepts, start=1):
+                        if add_concept_to_aggregate(c, label, rank, "repair"):
+                            candidate_recall_repair_debug["new_candidate_count"] += 1
+                if candidate_recall_repair_debug["repair_candidate_count"]:
+                    normalised = build_normalised_candidates()
+                    normalised, source_set_assembly_debug = assemble_beam_source_set_context(
+                        normalised,
+                        query,
+                        question_type,
+                        answer_window,
+                        max(top_k, 24),
+                        facets=variants + repair_queries,
+                    )
+                    source_set_assembly_debug["candidate_recall_repair_first_pass"] = {
+                        "fallback_reason": first_pass_assembly_debug.get("fallback_reason"),
+                        "trigger_reasons": candidate_recall_repair_debug["trigger_reasons"],
+                        "unresolved_slots": first_pass_assembly_debug.get("unresolved_slots", []),
+                    }
             if source_set_assembly_debug.get("fallback_reason") == "NO_BUNDLE_FORMED_FALLBACK":
                 fallback_normalised, fallback_debug = self._beam_pack_answer_window(
                     normalised,
@@ -1125,6 +1397,8 @@ class PithClient:
         }
         if source_set_assembly_debug is not None:
             query_debug["source_set_assembly"] = source_set_assembly_debug
+        if candidate_recall_repair_debug is not None:
+            query_debug["candidate_recall_repair"] = candidate_recall_repair_debug
         if source_context_pack_debug is not None:
             query_debug["source_context_pack"] = source_context_pack_debug
         if source_set_rerank_debug is not None:
