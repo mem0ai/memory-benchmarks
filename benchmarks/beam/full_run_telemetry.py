@@ -193,16 +193,21 @@ def build_benchmark_contract(
     cutoff_result: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     cutoff_result = cutoff_result or {}
-    reasons: list[str] = []
+    quarantine_reasons: list[str] = []
+    review_reasons: list[str] = []
+    context_reasons: list[str] = []
+    all_reasons: list[str] = []
     evidence: list[dict[str, Any]] = []
 
     generated_answer = str(cutoff_result.get("generated_answer", "") or "")
     if not generated_answer.strip() and not cutoff_result.get("error"):
         _add_contract_reason(
-            reasons,
+            quarantine_reasons,
             evidence,
             "EMPTY_GENERATED_ANSWER",
             "Generated answer is blank without an explicit cutoff execution error.",
+            severity="hard",
+            all_reasons=all_reasons,
         )
 
     nugget_scores = cutoff_result.get("nugget_scores")
@@ -216,40 +221,48 @@ def build_benchmark_contract(
         reason = str(item.get("reason", "") or "")
         if not reason.strip():
             _add_contract_reason(
-                reasons,
+                quarantine_reasons,
                 evidence,
                 "EMPTY_JUDGE_REASON",
                 f"Nugget {idx} has blank judge reason with score {score}.",
                 {"nugget_index": idx, "nugget": nugget[:240]},
+                severity="hard",
+                all_reasons=all_reasons,
             )
         literal = _extract_required_literal(nugget)
         if score == 0.0 and literal and _normalized_contains(generated_answer, literal):
             _add_contract_reason(
-                reasons,
+                quarantine_reasons,
                 evidence,
                 "EXACT_LITERAL_MATCH_SCORED_ZERO",
                 f"Required literal {literal!r} appears in generated answer but nugget score is 0.0.",
                 {"nugget_index": idx, "literal": literal},
+                severity="hard",
+                all_reasons=all_reasons,
             )
 
     arithmetic = _rubric_arithmetic_contradictions(evaluation.get("rubric") or [])
     for item in arithmetic:
         _add_contract_reason(
-            reasons,
+            quarantine_reasons,
             evidence,
             "RUBRIC_ARITHMETIC_CONTRADICTION",
             item["detail"],
             item,
+            severity="hard",
+            all_reasons=all_reasons,
         )
 
     unsupported = _unsupported_expected_answers(evaluation)
     for item in unsupported:
         _add_contract_reason(
-            reasons,
+            review_reasons,
             evidence,
             "UNSUPPORTED_EXPECTED_ANSWER",
             item["detail"],
             item,
+            severity="review",
+            all_reasons=all_reasons,
         )
 
     duplicate_count = 0
@@ -258,26 +271,31 @@ def build_benchmark_contract(
         duplicate_count = int(diagnostics.get("duplicate_source_refs", 0) or 0)
     if duplicate_count > 0:
         _add_contract_reason(
-            reasons,
+            context_reasons,
             evidence,
             "DUPLICATE_SOURCE_REF_AMBIGUITY",
             f"Source diagnostics reports {duplicate_count} duplicate source ref(s).",
-            {"quarantine_context_only": len(reasons) == 0},
+            {"quarantine_context_only": True},
+            severity="context",
+            all_reasons=all_reasons,
         )
 
-    hard_reasons = {
-        "EMPTY_GENERATED_ANSWER",
-        "EMPTY_JUDGE_REASON",
-        "EXACT_LITERAL_MATCH_SCORED_ZERO",
-        "RUBRIC_ARITHMETIC_CONTRADICTION",
-        "UNSUPPORTED_EXPECTED_ANSWER",
-    }
-    quarantine_required = any(reason in hard_reasons for reason in reasons)
+    quarantine_required = bool(quarantine_reasons)
+    review_required = bool(all_reasons)
+    review_state = (
+        "hard_quarantine"
+        if quarantine_required
+        else ("review_required" if review_required else "not_required")
+    )
     return {
         "quarantine_required": quarantine_required,
-        "quarantine_reasons": reasons,
+        "quarantine_reasons": quarantine_reasons,
+        "all_reasons": all_reasons,
+        "review_required": review_required,
+        "review_reasons": review_reasons,
+        "context_reasons": context_reasons,
         "evidence": evidence,
-        "review_state": "review_required" if reasons else "not_required",
+        "review_state": review_state,
     }
 
 
@@ -290,15 +308,30 @@ def build_telemetry_summary(rows: list[dict[str, Any]], *, telemetry_level: str 
     primitives: Counter[str] = Counter()
     missing: Counter[str] = Counter()
     quarantine_reasons: Counter[str] = Counter()
+    review_reasons: Counter[str] = Counter()
+    context_reasons: Counter[str] = Counter()
+    all_reasons: Counter[str] = Counter()
     rca_grade_rows = 0
+    hard_quarantine_rows = 0
+    review_required_rows = 0
     for row in rows:
         failure = row.get("failure_analysis") if isinstance(row.get("failure_analysis"), dict) else {}
         labels[str(failure.get("candidate_failure_label", "unknown"))] += 1
         for primitive in failure.get("product_primitives", []) or ["unknown"]:
             primitives[str(primitive)] += 1
         contract = row.get("benchmark_contract") if isinstance(row.get("benchmark_contract"), dict) else {}
+        if contract.get("quarantine_required"):
+            hard_quarantine_rows += 1
+        if contract.get("review_required"):
+            review_required_rows += 1
         for reason in contract.get("quarantine_reasons", []) or []:
             quarantine_reasons[str(reason)] += 1
+        for reason in contract.get("review_reasons", []) or []:
+            review_reasons[str(reason)] += 1
+        for reason in contract.get("context_reasons", []) or []:
+            context_reasons[str(reason)] += 1
+        for reason in contract.get("all_reasons", []) or []:
+            all_reasons[str(reason)] += 1
         completeness = row.get("completeness") if isinstance(row.get("completeness"), dict) else {}
         if completeness.get("rca_grade"):
             rca_grade_rows += 1
@@ -311,11 +344,62 @@ def build_telemetry_summary(rows: list[dict[str, Any]], *, telemetry_level: str 
         "telemetry_level": telemetry_level,
         "total_rows": len(rows),
         "rca_grade_rows": rca_grade_rows,
+        "hard_quarantine_rows": hard_quarantine_rows,
+        "review_required_rows": review_required_rows,
         "by_candidate_failure_label": dict(sorted(labels.items())),
         "by_product_primitive": dict(sorted(primitives.items())),
         "by_quarantine_reason": dict(sorted(quarantine_reasons.items())),
+        "by_review_reason": dict(sorted(review_reasons.items())),
+        "by_context_reason": dict(sorted(context_reasons.items())),
+        "by_all_reason": dict(sorted(all_reasons.items())),
+        "score_views": _score_views(rows),
         "missing_field_counts": dict(sorted(missing.items())),
     }
+
+
+def _score_views(rows: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    raw_rows = list(rows)
+    hard_clean_rows = [
+        row
+        for row in rows
+        if not (
+            isinstance(row.get("benchmark_contract"), dict)
+            and row["benchmark_contract"].get("quarantine_required")
+        )
+    ]
+    review_clean_rows = [
+        row
+        for row in hard_clean_rows
+        if not (
+            isinstance(row.get("benchmark_contract"), dict)
+            and row["benchmark_contract"].get("review_required")
+        )
+    ]
+    return {
+        "raw": _score_view(raw_rows),
+        "hard_quarantine_excluded": _score_view(hard_clean_rows),
+        "review_clean": _score_view(review_clean_rows),
+    }
+
+
+def _score_view(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    scores = [_row_score(row) for row in rows]
+    total = len(scores)
+    correct = sum(1 for score in scores if score >= 0.5)
+    return {
+        "total": total,
+        "correct": correct,
+        "accuracy": correct / total * 100 if total else 0.0,
+        "avg_score": sum(scores) / total if total else 0.0,
+    }
+
+
+def _row_score(row: dict[str, Any]) -> float:
+    answer = row.get("answer") if isinstance(row.get("answer"), dict) else {}
+    try:
+        return float(answer.get("score", 0.0) or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
 
 
 def build_run_manifest(
@@ -503,10 +587,17 @@ def _add_contract_reason(
     reason: str,
     detail: str,
     extra: dict[str, Any] | None = None,
+    *,
+    severity: str | None = None,
+    all_reasons: list[str] | None = None,
 ) -> None:
     if reason not in reasons:
         reasons.append(reason)
+    if all_reasons is not None and reason not in all_reasons:
+        all_reasons.append(reason)
     item = {"reason": reason, "detail": detail}
+    if severity:
+        item["severity"] = severity
     if extra:
         item.update(extra)
     evidence.append(item)

@@ -9,6 +9,7 @@ import pytest
 from benchmarks.beam.full_run_telemetry import (
     TELEMETRY_SCHEMA_VERSION,
     build_question_telemetry,
+    build_telemetry_summary,
     product_primitive_for_question_type,
     validate_full_run_question_inventory,
     validate_full_run_telemetry_preflight,
@@ -163,6 +164,8 @@ def test_contract_quarantines_empty_answer_and_judge_reason() -> None:
     row = build_question_telemetry(evaluation, telemetry_level="full")
 
     assert row["benchmark_contract"]["quarantine_required"] is True
+    assert row["benchmark_contract"]["review_required"] is True
+    assert row["benchmark_contract"]["review_state"] == "hard_quarantine"
     assert "EMPTY_GENERATED_ANSWER" in row["benchmark_contract"]["quarantine_reasons"]
     assert "EMPTY_JUDGE_REASON" in row["benchmark_contract"]["quarantine_reasons"]
     assert row["failure_analysis"]["candidate_failure_label"] == "benchmark_contract_or_judge_anomaly"
@@ -210,12 +213,14 @@ def test_duplicate_source_ref_is_context_without_hard_quarantine() -> None:
 
     row = build_question_telemetry(evaluation, telemetry_level="full")
 
-    assert "DUPLICATE_SOURCE_REF_AMBIGUITY" in row["benchmark_contract"]["quarantine_reasons"]
+    assert "DUPLICATE_SOURCE_REF_AMBIGUITY" in row["benchmark_contract"]["context_reasons"]
+    assert "DUPLICATE_SOURCE_REF_AMBIGUITY" in row["benchmark_contract"]["all_reasons"]
     assert row["benchmark_contract"]["quarantine_required"] is False
+    assert row["benchmark_contract"]["review_required"] is True
     assert row["failure_analysis"]["candidate_failure_label"] == "benchmark_ambiguity"
 
 
-def test_unsupported_expected_answer_is_review_required_quarantine() -> None:
+def test_unsupported_expected_answer_is_review_only_by_default() -> None:
     evaluation = _evaluation(question_type="knowledge_update", score=0.0)
     evaluation["rubric"] = ["LLM response should state: May 22"]
     evaluation["retrieval"]["search_results"][0]["memory"] = "The appointment is scheduled for May 20."
@@ -227,9 +232,58 @@ def test_unsupported_expected_answer_is_review_required_quarantine() -> None:
 
     row = build_question_telemetry(evaluation, telemetry_level="full")
 
-    assert "UNSUPPORTED_EXPECTED_ANSWER" in row["benchmark_contract"]["quarantine_reasons"]
+    assert "UNSUPPORTED_EXPECTED_ANSWER" in row["benchmark_contract"]["review_reasons"]
+    assert "UNSUPPORTED_EXPECTED_ANSWER" in row["benchmark_contract"]["all_reasons"]
+    assert row["benchmark_contract"]["quarantine_reasons"] == []
+    assert row["benchmark_contract"]["quarantine_required"] is False
+    assert row["benchmark_contract"]["review_required"] is True
     assert row["benchmark_contract"]["review_state"] == "review_required"
-    assert row["failure_analysis"]["candidate_failure_label"] == "benchmark_contract_or_judge_anomaly"
+    assert row["failure_analysis"]["candidate_failure_label"] == "ranking_miss"
+
+
+def test_telemetry_summary_reports_reason_channels_and_score_views() -> None:
+    hard_eval = _evaluation(
+        retrieval_root="COMPLETE_IN_ANSWER_CONTEXT",
+        post_root="COMPLETE_IN_ANSWER_CONTEXT_FAIL",
+        score=0.0,
+    )
+    hard_eval["cutoff_results"]["top_10"]["generated_answer"] = ""
+    hard_eval["cutoff_results"]["top_10"]["nugget_scores"] = [
+        {"nugget": "Expected fact", "score": 0.0, "reason": ""}
+    ]
+
+    review_eval = _evaluation(
+        question_type="knowledge_update",
+        retrieval_root="COMPLETE_IN_ANSWER_CONTEXT",
+        score=1.0,
+    )
+    review_eval["rubric"] = ["LLM response should state: May 22"]
+    review_eval["retrieval"]["search_results"][0]["memory"] = "The appointment is scheduled for May 20."
+
+    clean_eval = _evaluation(
+        question_type="information_extraction",
+        retrieval_root="COMPLETE_IN_ANSWER_CONTEXT",
+        score=1.0,
+    )
+
+    rows = [
+        build_question_telemetry(hard_eval, telemetry_level="full"),
+        build_question_telemetry(review_eval, telemetry_level="full"),
+        build_question_telemetry(clean_eval, telemetry_level="full"),
+    ]
+    summary = build_telemetry_summary(rows)
+
+    assert summary["hard_quarantine_rows"] == 1
+    assert summary["review_required_rows"] == 2
+    assert summary["by_quarantine_reason"]["EMPTY_GENERATED_ANSWER"] == 1
+    assert summary["by_review_reason"]["UNSUPPORTED_EXPECTED_ANSWER"] == 1
+    assert summary["by_all_reason"]["UNSUPPORTED_EXPECTED_ANSWER"] == 1
+    assert summary["score_views"]["raw"]["total"] == 3
+    assert summary["score_views"]["raw"]["correct"] == 2
+    assert summary["score_views"]["hard_quarantine_excluded"]["total"] == 2
+    assert summary["score_views"]["hard_quarantine_excluded"]["correct"] == 2
+    assert summary["score_views"]["review_clean"]["total"] == 1
+    assert summary["score_views"]["review_clean"]["correct"] == 1
 
 
 def test_product_primitive_mapping_all_known_types() -> None:
