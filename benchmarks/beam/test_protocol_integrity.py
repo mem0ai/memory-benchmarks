@@ -628,6 +628,191 @@ def test_pith_search_preserves_nested_source_identity_metadata() -> None:
     assert result["results"][0]["beam_source_role"] == "assistant"
 
 
+def test_pith_search_surfaces_relevant_verbatim_fragments_in_candidate_memory() -> None:
+    client = PithClient()
+
+    async def fake_search(_payload, _user_id):
+        return {
+            "activated_concepts": [
+                {
+                    "concept_id": "c1",
+                    "summary": "BENCH109 validation seed says Atlas owner is Mira Chen.",
+                    "relevance_score": 0.9,
+                    "confidence": 0.85,
+                    "verbatim_fragments": [
+                        {
+                            "content": (
+                                "[USER] codename zq40344\n\n"
+                                "[ASSISTANT] ok"
+                            )
+                        }
+                    ],
+                }
+            ]
+        }
+
+    client._conversation_search = fake_search  # type: ignore[method-assign]
+    result = asyncio.run(
+        client.search(
+            "What is codename zq40344?",
+            "beam-user",
+            top_k=5,
+            metadata={
+                "benchmark": "beam",
+                "question_type": "multi_session_reasoning",
+            },
+        )
+    )
+
+    candidate_memory = result["results"][0]["memory"]
+    assert "BENCH109 validation seed says Atlas owner is Mira Chen." in candidate_memory
+    assert "Verbatim evidence:" in candidate_memory
+    assert "codename zq40344" in candidate_memory
+
+
+def test_pith_search_rejects_query_echo_verbatim_fragments() -> None:
+    client = PithClient()
+
+    async def fake_search(_payload, _user_id):
+        return {
+            "activated_concepts": [
+                {
+                    "concept_id": "c1",
+                    "summary": "BENCH109 validation seed says Atlas owner is Mira Chen.",
+                    "relevance_score": 0.9,
+                    "confidence": 0.85,
+                    "verbatim_fragments": [
+                        {
+                            # ADVERSARIAL-FP: retrieval query echo must not become evidence.
+                            "content": (
+                                "[USER] What is codename zq40344?\n\n"
+                                "[ASSISTANT]"
+                            )
+                        }
+                    ],
+                }
+            ]
+        }
+
+    client._conversation_search = fake_search  # type: ignore[method-assign]
+    result = asyncio.run(
+        client.search(
+            "What is codename zq40344?",
+            "beam-user",
+            top_k=5,
+            metadata={
+                "benchmark": "beam",
+                "question_type": "multi_session_reasoning",
+            },
+        )
+    )
+
+    candidate_memory = result["results"][0]["memory"]
+    assert "zq40344" not in candidate_memory
+    assert "Verbatim evidence:" not in candidate_memory
+
+
+def test_pith_search_rejects_variant_query_echo_verbatim_fragments() -> None:
+    client = PithClient()
+
+    async def fake_search(_payload, _user_id):
+        return {
+            "activated_concepts": [
+                {
+                    "concept_id": "c1",
+                    "summary": "BENCH109 validation seed says Atlas owner is Mira Chen.",
+                    "relevance_score": 0.9,
+                    "confidence": 0.85,
+                    "verbatim_fragments": [
+                        {
+                            # ADVERSARIAL-FP: generated retrieval variants are not evidence.
+                            "content": (
+                                "[USER] Across sessions, retrieve updates for codename zq40344\n\n"
+                                "[ASSISTANT]"
+                            )
+                        }
+                    ],
+                }
+            ]
+        }
+
+    client._conversation_search = fake_search  # type: ignore[method-assign]
+    result = asyncio.run(
+        client.search(
+            "What is codename zq40344?",
+            "beam-user",
+            top_k=5,
+            metadata={
+                "benchmark": "beam",
+                "question_type": "multi_session_reasoning",
+            },
+        )
+    )
+
+    candidate_memory = result["results"][0]["memory"]
+    assert "zq40344" not in candidate_memory
+    assert "Verbatim evidence:" not in candidate_memory
+
+
+def test_pith_search_keeps_prior_answered_question_fragment() -> None:
+    client = PithClient()
+
+    async def fake_search(_payload, _user_id):
+        return {
+            "activated_concepts": [
+                {
+                    "concept_id": "c1",
+                    "summary": "BENCH109 validation seed says Atlas owner is Mira Chen.",
+                    "relevance_score": 0.9,
+                    "confidence": 0.85,
+                    "verbatim_fragments": [
+                        {
+                            "content": (
+                                "[USER] What is codename zq40344?\n\n"
+                                "[ASSISTANT] zq40344 is the validation sentinel."
+                            )
+                        }
+                    ],
+                }
+            ]
+        }
+
+    client._conversation_search = fake_search  # type: ignore[method-assign]
+    result = asyncio.run(
+        client.search(
+            "What is codename zq40344?",
+            "beam-user",
+            top_k=5,
+            metadata={
+                "benchmark": "beam",
+                "question_type": "multi_session_reasoning",
+            },
+        )
+    )
+
+    candidate_memory = result["results"][0]["memory"]
+    assert "zq40344 is the validation sentinel" in candidate_memory
+    assert "Verbatim evidence:" in candidate_memory
+
+
+def test_pith_search_ignores_malformed_or_irrelevant_verbatim_fragments() -> None:
+    concept = {
+        "summary": "BENCH109 validation seed says Atlas owner is Mira Chen.",
+        "verbatim_fragments": [
+            {"unexpected": "codename zq40344"},
+            {"content": "unrelated fallback detail about another benchmark row"},
+            123,
+        ],
+    }
+
+    fragments = PithClient._beam_relevant_verbatim_fragments(
+        concept,
+        "What is codename zq40344?",
+    )
+
+    assert fragments == []
+
+
 def test_pith_search_recovers_source_identity_from_observed_marker() -> None:
     client = PithClient()
 

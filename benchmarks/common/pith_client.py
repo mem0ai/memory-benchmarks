@@ -69,6 +69,8 @@ _BEAM_ENDPOINT_STOPWORDS = _BEAM_CONTEXT_STOPWORDS | frozenset(
 _BEAM_RECALL_REPAIR_MAX_QUERIES = 3
 _BEAM_RECALL_REPAIR_TOP_K = 12
 _BEAM_RECALL_REPAIR_RRF_K = 60
+_BEAM_VERBATIM_FRAGMENT_LIMIT = 2
+_BEAM_VERBATIM_FRAGMENT_CHARS = 500
 
 
 class PithClient:
@@ -443,6 +445,110 @@ class PithClient:
             elif len(lowered) >= 4:
                 anchors["terms"].append(lowered)
         return {key: list(dict.fromkeys(values)) for key, values in anchors.items()}
+
+    @staticmethod
+    def _beam_fragment_content(fragment: Any) -> str:
+        """Extract text from a Pith verbatim fragment payload."""
+        if isinstance(fragment, str):
+            return fragment.strip()
+        if not isinstance(fragment, dict):
+            return ""
+        for key in ("content", "full_content", "text", "raw_content"):
+            value = fragment.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+        return ""
+
+    @staticmethod
+    def _beam_normalise_text(text: str) -> str:
+        return re.sub(r"\s+", " ", (text or "").strip()).lower()
+
+    @staticmethod
+    def _beam_is_query_echo_fragment(content: str, query: str) -> bool:
+        """Reject retrieval-query fragments that echo the question as evidence."""
+        normalised_query = PithClient._beam_normalise_text(query)
+        normalised_content = PithClient._beam_normalise_text(content)
+        if not normalised_query or not normalised_content:
+            return False
+        if normalised_content == normalised_query:
+            return True
+
+        match = re.match(
+            r"^\[USER\]\s*(?P<user>.*?)(?:\s*\[ASSISTANT\]\s*(?P<assistant>.*))?$",
+            content.strip(),
+            flags=re.IGNORECASE | re.DOTALL,
+        )
+        if not match:
+            return False
+        user_part = PithClient._beam_normalise_text(match.group("user") or "")
+        assistant_part = PithClient._beam_normalise_text(match.group("assistant") or "")
+        if not assistant_part:
+            return True
+        return False
+
+    @staticmethod
+    def _beam_relevant_verbatim_fragments(concept: dict[str, Any], query: str) -> list[str]:
+        """Select bounded, query-relevant verbatim fragments for BEAM candidates."""
+        fragments = concept.get("verbatim_fragments")
+        if not isinstance(fragments, list):
+            return []
+
+        anchors = PithClient._beam_extract_query_anchors(query)
+        anchor_values = [
+            anchor.lower()
+            for anchor in (
+                anchors.get("code", [])
+                + anchors.get("path", [])
+                + anchors.get("date", [])
+                + anchors.get("terms", [])
+            )
+        ]
+        if not anchor_values:
+            return []
+
+        selected: list[str] = []
+        seen: set[str] = set()
+        for fragment in fragments:
+            content = PithClient._beam_fragment_content(fragment)
+            if not content or PithClient._beam_is_query_echo_fragment(content, query):
+                continue
+            lowered = content.lower()
+            if not any(anchor in lowered for anchor in anchor_values):
+                continue
+            trimmed = content[:_BEAM_VERBATIM_FRAGMENT_CHARS].strip()
+            normalised = PithClient._beam_normalise_text(trimmed)
+            if not trimmed or normalised in seen:
+                continue
+            seen.add(normalised)
+            selected.append(trimmed)
+            if len(selected) >= _BEAM_VERBATIM_FRAGMENT_LIMIT:
+                break
+        return selected
+
+    @staticmethod
+    def _beam_candidate_memory(
+        concept: dict[str, Any],
+        query: str,
+        include_verbatim: bool,
+    ) -> str:
+        """Build candidate text that preserves relevant BEAM verbatim evidence."""
+        summary = str(concept.get("summary", "") or "").strip()
+        if not include_verbatim:
+            return summary
+
+        fragments = []
+        summary_normalised = PithClient._beam_normalise_text(summary)
+        for fragment in PithClient._beam_relevant_verbatim_fragments(concept, query):
+            fragment_normalised = PithClient._beam_normalise_text(fragment)
+            if summary_normalised and fragment_normalised in summary_normalised:
+                continue
+            fragments.append(fragment)
+        if not fragments:
+            return summary
+        fragment_text = "\n".join(f"- {fragment}" for fragment in fragments)
+        if summary:
+            return f"{summary}\n\nVerbatim evidence:\n{fragment_text}"
+        return f"Verbatim evidence:\n{fragment_text}"
 
     @staticmethod
     def _beam_interval_endpoint_groups(query: str) -> list[list[str]]:
@@ -1141,10 +1247,11 @@ class PithClient:
                 or concept.get("created_at", "")
             )
             source_identity = self._beam_source_identity_from_concept(concept)
+            candidate_memory = self._beam_candidate_memory(concept, query, include_verbatim)
 
             if entry is None:
                 entry = {
-                    "memory": concept.get("summary", ""),
+                    "memory": candidate_memory,
                     "score": relevance,
                     "id": concept.get("concept_id", ""),
                     "created_at": source_created_at,
@@ -1163,8 +1270,11 @@ class PithClient:
                     float(entry.get("_max_confidence", 0.0) or 0.0),
                     float(concept.get("confidence", 0.0) or 0.0),
                 )
-                if not entry.get("memory") and concept.get("summary"):
-                    entry["memory"] = concept.get("summary", "")
+                if candidate_memory and (
+                    not entry.get("memory")
+                    or len(candidate_memory) > len(str(entry.get("memory", "") or ""))
+                ):
+                    entry["memory"] = candidate_memory
                 if not entry.get("created_at") and source_created_at:
                     entry["created_at"] = source_created_at
                 for key, value in source_identity.items():
