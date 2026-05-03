@@ -465,6 +465,112 @@ def collect_expected_source_turns_by_question(
     return expected
 
 
+def _build_runner_question_inventory(
+    dataset: dict[str, list[dict]],
+    chat_sizes: list[str],
+    conv_indices: list[int],
+    q_type_filter: set[str] | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Return the exact BEAM question IDs this runner can process."""
+    inventory: dict[str, dict[str, Any]] = {}
+    for size in chat_sizes:
+        convs = dataset.get(size, [])
+        for ci in [i for i in conv_indices if i < len(convs)]:
+            questions = extract_probing_questions(convs[ci])
+            if q_type_filter:
+                questions = [
+                    q for q in questions if q.get("question_type") in q_type_filter
+                ]
+            for qi, question in enumerate(questions):
+                question_type = question.get("question_type", "unknown")
+                qid = f"{size}_{ci}_q{qi}_{question_type}"
+                inventory[qid] = {
+                    "chat_size": size,
+                    "conversation_idx": ci,
+                    "question_idx": qi,
+                    "question_type": question_type,
+                }
+    return inventory
+
+
+def _validate_runner_question_selector(
+    dataset: dict[str, list[dict]],
+    chat_sizes: list[str],
+    conv_indices: list[int],
+    question_id_filter: set[str] | None,
+    q_type_filter: set[str] | None = None,
+    require_exact: bool = False,
+) -> dict[str, Any]:
+    """Fail fast when an external question-id selector drifts from runner IDs."""
+    inventory = _build_runner_question_inventory(
+        dataset=dataset,
+        chat_sizes=chat_sizes,
+        conv_indices=conv_indices,
+        q_type_filter=q_type_filter,
+    )
+    inventory_ids = set(inventory)
+    if not question_id_filter:
+        if require_exact:
+            raise ValueError(
+                "--require-runner-derived-selector requires --question-ids-file"
+            )
+        return {
+            "inventory_count": len(inventory_ids),
+            "selected_count": len(inventory_ids),
+            "missing_ids": [],
+            "extra_ids": [],
+            "exact_inventory_count": len(inventory_ids),
+            "require_exact": require_exact,
+        }
+
+    missing_ids = sorted(question_id_filter - inventory_ids)
+    selected_ids = sorted(question_id_filter & inventory_ids)
+    exact_inventory_ids = inventory_ids
+    if require_exact and q_type_filter is None and selected_ids:
+        selected_types = {
+            inventory[qid]["question_type"]
+            for qid in selected_ids
+            if qid in inventory
+        }
+        exact_inventory_ids = {
+            qid
+            for qid, metadata in inventory.items()
+            if metadata["question_type"] in selected_types
+        }
+    extra_ids = sorted(exact_inventory_ids - question_id_filter)
+
+    if missing_ids:
+        examples = ", ".join(missing_ids[:5])
+        raise ValueError(
+            "--question-ids-file contains IDs that this runner will never process "
+            f"for the selected chat sizes/conversations: {examples}. "
+            "Regenerate the selector from the runner inventory; BEAM question IDs "
+            "are zero-based and are assigned after the runner's own question ordering."
+        )
+    if not selected_ids:
+        raise ValueError(
+            "--question-ids-file selected 0 runnable questions for the selected "
+            "chat sizes/conversations"
+        )
+    if require_exact and set(selected_ids) != exact_inventory_ids:
+        examples = ", ".join(extra_ids[:5])
+        raise ValueError(
+            "--require-runner-derived-selector requires the selector file to match "
+            "the runner-derived question inventory exactly. "
+            f"Selector has {len(selected_ids)} IDs; runner inventory has "
+            f"{len(exact_inventory_ids)} IDs. Missing from selector: {examples}"
+        )
+
+    return {
+        "inventory_count": len(inventory_ids),
+        "selected_count": len(selected_ids),
+        "missing_ids": missing_ids,
+        "extra_ids": extra_ids,
+        "exact_inventory_count": len(exact_inventory_ids),
+        "require_exact": require_exact,
+    }
+
+
 def _classify_retrieval_root_cause(
     answer_cutoff_diag: dict[str, Any],
     all_diag: dict[str, Any],
@@ -852,6 +958,52 @@ def _metric_aggregate(conn: sqlite3.Connection, metric: str, aggregate: str) -> 
     return None if row is None or row[0] is None else float(row[0])
 
 
+def _metric_events(
+    conn: sqlite3.Connection,
+    metric_names: set[str],
+) -> list[dict[str, Any]]:
+    if not _table_exists(conn, "metrics"):
+        return []
+    columns = _table_columns(conn, "metrics")
+    metric_col = "metric" if "metric" in columns else "name" if "name" in columns else None
+    value_col = "value" if "value" in columns else None
+    if value_col is None and "metric_value" in columns:
+        value_col = "metric_value"
+    if not metric_col or not value_col:
+        return []
+    timestamp_col = "timestamp" if "timestamp" in columns else None
+    labels_col = "labels" if "labels" in columns else None
+    selected = [metric_col, value_col]
+    if timestamp_col:
+        selected.append(timestamp_col)
+    if labels_col:
+        selected.append(labels_col)
+
+    placeholders = ",".join("?" for _ in metric_names)
+    order_col = "id" if "id" in columns else timestamp_col or metric_col
+    events: list[dict[str, Any]] = []
+    for values in conn.execute(
+        f"SELECT {', '.join(selected)} FROM metrics "
+        f"WHERE {metric_col} IN ({placeholders}) ORDER BY {order_col}",
+        tuple(sorted(metric_names)),
+    ):
+        row = dict(zip(selected, values, strict=False))
+        labels_raw = row.get(labels_col) if labels_col else None
+        try:
+            labels = json.loads(labels_raw) if labels_raw else {}
+        except (TypeError, json.JSONDecodeError):
+            labels = {"raw": str(labels_raw)}
+        events.append(
+            {
+                "metric": row.get(metric_col),
+                "value": float(row.get(value_col) or 0.0),
+                "timestamp": row.get(timestamp_col) if timestamp_col else None,
+                "labels": labels,
+            }
+        )
+    return events
+
+
 def compute_exact_source_coverage(
     conn: sqlite3.Connection,
     expected_source_turns: dict[str, str],
@@ -1029,6 +1181,10 @@ def audit_pith_benchmark_db(
             value for value in (budget_floor_breaches, pipeline_floor_breaches) if value is not None
         ]
         metric_floor_breaches = max(floor_values) if floor_values else 0.0
+        floor_breach_events = _metric_events(
+            conn,
+            {"learn_budget_floor_breaches", "session_learn_floor_breach"},
+        )
         min_budget_remaining = _metric_aggregate(conn, "learn_budget_remaining", "MIN")
 
         if metric_floor_breaches != 0:
@@ -1095,6 +1251,7 @@ def audit_pith_benchmark_db(
         "db_path": db_path,
         "metrics": {
             "learn_budget_floor_breaches_sum": metric_floor_breaches,
+            "learn_budget_floor_breach_events": floor_breach_events,
             "learn_budget_remaining_min": min_budget_remaining,
             "total_concepts": total_concepts,
             "temporal_anchored_concepts": temporal_anchored,
@@ -2076,6 +2233,14 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help="Path to a JSON array of BEAM question_ids to process in Phase 2",
     )
+    parser.add_argument(
+        "--require-runner-derived-selector",
+        action="store_true",
+        help=(
+            "Require --question-ids-file to exactly match the runner-derived "
+            "question inventory after chat-size, conversation, and question-type filters"
+        ),
+    )
     parser.add_argument("--rpm", type=int, default=200, help="Requests per minute for LLM")
     parser.add_argument("--backend", default="oss", choices=["oss", "cloud", "pith"],
                         help="Backend: 'oss' or 'cloud' for Mem0, 'pith' for a live Pith HTTP server")
@@ -2189,6 +2354,19 @@ async def async_main() -> None:
 
     # Download dataset
     dataset = download_dataset(chat_sizes, cache_dir, logger)
+    try:
+        selector_summary = _validate_runner_question_selector(
+            dataset=dataset,
+            chat_sizes=chat_sizes,
+            conv_indices=conv_indices,
+            question_id_filter=question_id_filter,
+            q_type_filter=q_type_filter,
+            require_exact=args.require_runner_derived_selector,
+        )
+    except ValueError as exc:
+        print(f"ERROR: {exc}")
+        sys.exit(2)
+
     if args.require_full_run_telemetry:
         strict_total_questions = 0
         for size in chat_sizes:
@@ -2224,6 +2402,7 @@ async def async_main() -> None:
     benchmark_protocol: dict[str, Any] = {
         "backend": backend,
         "run_id": run_id,
+        "selector": selector_summary,
         "env_snapshot": {
             "PITH_BENCHMARK_MODE": os.getenv("PITH_BENCHMARK_MODE"),
             "PITH_BENCHMARK_DEDUP_BYPASS": os.getenv("PITH_BENCHMARK_DEDUP_BYPASS"),

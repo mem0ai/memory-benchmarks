@@ -10,7 +10,9 @@ import sys
 import pytest
 
 from benchmarks.beam.run import (
+    _build_runner_question_inventory,
     _flatten_source_chat_ids,
+    _validate_runner_question_selector,
     audit_pith_benchmark_env,
     audit_pith_benchmark_db,
     batch_to_chunks,
@@ -91,6 +93,86 @@ def test_flatten_source_chat_ids_handles_nested_shapes() -> None:
     ]
 
 
+def _selector_guard_dataset() -> dict:
+    conversation = {
+        "chat": [],
+        "probing_questions": {
+            "abstention": [{"question_text": "a1"}, {"question_text": "a2"}],
+            "contradiction_resolution": [
+                {"question_text": "c1"},
+                {"question_text": "c2"},
+            ],
+        },
+    }
+    return {"100K": [json.loads(json.dumps(conversation)) for _ in range(2)]}
+
+
+def test_runner_question_inventory_uses_runner_zero_based_ids() -> None:
+    inventory = _build_runner_question_inventory(
+        _selector_guard_dataset(),
+        ["100K"],
+        [0],
+    )
+
+    assert "100K_0_q2_contradiction_resolution" in inventory
+    assert "100K_0_q3_contradiction_resolution" in inventory
+    assert "100K_0_q1_contradiction_resolution" not in inventory
+
+
+def test_selector_guard_rejects_manual_one_based_question_ids() -> None:
+    with pytest.raises(ValueError, match="will never process"):
+        _validate_runner_question_selector(
+            _selector_guard_dataset(),
+            ["100K"],
+            [0],
+            {
+                "100K_0_q1_contradiction_resolution",
+                "100K_0_q2_contradiction_resolution",
+            },
+        )
+
+
+def test_selector_guard_requires_complete_runner_derived_type_selector() -> None:
+    with pytest.raises(ValueError, match="match the runner-derived question inventory"):
+        _validate_runner_question_selector(
+            _selector_guard_dataset(),
+            ["100K"],
+            [0, 1],
+            {
+                "100K_0_q2_contradiction_resolution",
+                "100K_0_q3_contradiction_resolution",
+            },
+            require_exact=True,
+        )
+
+    summary = _validate_runner_question_selector(
+        _selector_guard_dataset(),
+        ["100K"],
+        [0, 1],
+        {
+            "100K_0_q2_contradiction_resolution",
+            "100K_0_q3_contradiction_resolution",
+            "100K_1_q2_contradiction_resolution",
+            "100K_1_q3_contradiction_resolution",
+        },
+        require_exact=True,
+    )
+
+    assert summary["selected_count"] == 4
+    assert summary["exact_inventory_count"] == 4
+
+
+def test_selector_guard_exact_mode_requires_question_id_file() -> None:
+    with pytest.raises(ValueError, match="requires --question-ids-file"):
+        _validate_runner_question_selector(
+            _selector_guard_dataset(),
+            ["100K"],
+            [0],
+            None,
+            require_exact=True,
+        )
+
+
 def test_compute_exact_source_coverage_reads_metric_column_schema() -> None:
     conn = sqlite3.connect(":memory:")
     conn.execute("CREATE TABLE concepts (summary TEXT, data TEXT)")
@@ -144,6 +226,62 @@ def test_audit_uses_min_budget_remaining_not_sum(tmp_path) -> None:
 
     assert audit["metrics"]["learn_budget_remaining_min"] == 0
     assert "MIN(learn_budget_remaining)=0" in audit["failures"]
+
+
+def test_audit_reports_session_learn_floor_breach_reproducer_events(tmp_path) -> None:
+    db_path = tmp_path / "pith.db"
+    conn = sqlite3.connect(db_path)
+    conn.execute(
+        "CREATE TABLE metrics (id INTEGER PRIMARY KEY, timestamp TEXT, metric TEXT, value REAL, labels TEXT)"
+    )
+    conn.executemany(
+        "INSERT INTO metrics (timestamp, metric, value, labels) VALUES (?, ?, ?, ?)",
+        [
+            (
+                "2026-05-03T04:53:29",
+                "session_learn_floor_breach",
+                1,
+                '{"input_count":4,"output_count":0}',
+            ),
+            (
+                "2026-05-03T05:25:22",
+                "session_learn_floor_breach",
+                1,
+                '{"input_count":7,"output_count":0}',
+            ),
+            ("2026-05-03T05:25:23", "learn_budget_remaining", 999999, "{}"),
+        ],
+    )
+    conn.execute(
+        "CREATE TABLE concepts (summary TEXT, data TEXT, valid_from TEXT, original_date TEXT)"
+    )
+    conn.execute(
+        "INSERT INTO concepts VALUES (?, ?, ?, ?)",
+        (
+            "The source customer chose the cobalt launch plan.",
+            json.dumps(
+                {
+                    "signals": ["beam_source_message"],
+                    "metadata": {"benchmark_observation_date": "2024-01-02"},
+                }
+            ),
+            "2024-01-02T03:04:05+00:00",
+            "2024-01-02T03:04:05+00:00",
+        ),
+    )
+    conn.commit()
+    conn.close()
+
+    audit = audit_pith_benchmark_db(
+        str(db_path),
+        {"100K_0:7": "The source customer chose the cobalt launch plan."},
+        expected_observation_dates={"2024-01-02"},
+    )
+
+    events = audit["metrics"]["learn_budget_floor_breach_events"]
+    assert "learn_budget_floor_breaches=2" in audit["failures"]
+    assert [event["labels"]["input_count"] for event in events] == [4, 7]
+    assert all(event["labels"]["output_count"] == 0 for event in events)
 
 
 def _make_protocol_db(db_path, concept_rows: list[tuple[str, str, str, str | None]]) -> None:
