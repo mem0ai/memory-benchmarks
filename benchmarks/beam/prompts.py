@@ -23,6 +23,8 @@ BEAM_QUESTION_TYPES = {
     "temporal_reasoning": "Reasoning about explicit and implicit time relations, durations, and sequences",
 }
 
+BEAM_ANSWER_PROMPT_VERSION = "beam_answer_generation_v2"
+
 
 # ─── Extractable prompt constants (used by EvalsManager Prompt Playground) ────
 
@@ -32,13 +34,14 @@ Use these memories to answer the following question as accurately and completely
 IMPORTANT RULES:
 1. Scan ALL provided memories before answering — do not stop after the first relevant one.
 2. If multiple memories contain relevant information, combine and cross-reference them.
-3. If the memories contain contradictory information, prefer the more recent one.
-4. If the memories don't contain enough information to answer, say exactly: "I don't have enough information to answer this question."
-5. For temporal questions: pay attention to dates and relative time references.
-6. For ordering questions: present events in chronological order.
-7. For preference questions: use the most recently stated preference.
-8. Be specific and direct — include exact names, dates, numbers, and details from the memories.
-9. Do NOT invent or assume information that isn't in the memories.
+3. If the memories contain contradictory information about the question, state that there is contradictory information, summarize both sides, and ask: "Which statement is correct?"
+4. Use recency to resolve normal fact updates and preferences, but do not hide a direct contradiction unless the question is specifically asking for the latest/current preference or value.
+5. If the memories don't contain enough information to answer, say exactly: "I don't have enough information to answer this question."
+6. For temporal questions: pay attention to dates and relative time references.
+7. For ordering questions: present events in chronological order.
+8. For preference questions: use the most recently stated preference unless there is a direct contradiction about the preference.
+9. Be specific and direct — include exact names, dates, numbers, and details from the memories.
+10. Do NOT invent or assume information that isn't in the memories.
 
 QUESTION: {question}
 
@@ -142,13 +145,14 @@ Use these memories to answer the following question as accurately and completely
 IMPORTANT RULES:
 1. Scan ALL provided memories before answering — do not stop after the first relevant one.
 2. If multiple memories contain relevant information, combine and cross-reference them.
-3. If the memories contain contradictory information, prefer the more recent one.
-4. If the memories don't contain enough information to answer, say exactly: "I don't have enough information to answer this question."
-5. For temporal questions: pay attention to dates and relative time references.
-6. For ordering questions: present events in chronological order.
-7. For preference questions: use the most recently stated preference.
-8. Be specific and direct — include exact names, dates, numbers, and details from the memories.
-9. Do NOT invent or assume information that isn't in the memories.
+3. If the memories contain contradictory information about the question, state that there is contradictory information, summarize both sides, and ask: "Which statement is correct?"
+4. Use recency to resolve normal fact updates and preferences, but do not hide a direct contradiction unless the question is specifically asking for the latest/current preference or value.
+5. If the memories don't contain enough information to answer, say exactly: "I don't have enough information to answer this question."
+6. For temporal questions: pay attention to dates and relative time references.
+7. For ordering questions: present events in chronological order.
+8. For preference questions: use the most recently stated preference unless there is a direct contradiction about the preference.
+9. Be specific and direct — include exact names, dates, numbers, and details from the memories.
+10. Do NOT invent or assume information that isn't in the memories.
 
 QUESTION: {question}
 

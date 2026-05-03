@@ -75,6 +75,7 @@ from .full_run_telemetry import (
     write_telemetry_artifacts,
 )
 from .prompts import (
+    BEAM_ANSWER_PROMPT_VERSION,
     BEAM_JUDGE_SYSTEM_PROMPT,
     BEAM_QUESTION_TYPES,
     get_beam_answer_generation_prompt,
@@ -1733,7 +1734,7 @@ async def score_question_candidates(
         answer_latency_ms = round((time.monotonic() - answer_started) * 1000, 1)
         generated_answer = _postprocess_answer(raw_generated_answer)
         answer_trace = {
-            "prompt_version": "beam_answer_generation_v1",
+            "prompt_version": BEAM_ANSWER_PROMPT_VERSION,
             "answer_prompt": gen_prompt,
             "answer_window_order": _answer_window_order(sliced, original_ranks),
             "raw_answer_output": raw_generated_answer,
