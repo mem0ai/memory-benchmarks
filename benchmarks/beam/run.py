@@ -1004,6 +1004,54 @@ def _metric_events(
     return events
 
 
+def _strict_int_label(labels: dict[str, Any], key: str) -> int | None:
+    value = labels.get(key)
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float) and value.is_integer():
+        return int(value)
+    return None
+
+
+def _is_preserved_session_learn_floor_breach(event: dict[str, Any]) -> bool:
+    if event.get("metric") != "session_learn_floor_breach":
+        return False
+    if float(event.get("value") or 0.0) == 0.0:
+        return False
+    labels = event.get("labels")
+    if not isinstance(labels, dict):
+        return False
+    output_count = _strict_int_label(labels, "output_count")
+    attachment_count = _strict_int_label(labels, "verbatim_attachment_count")
+    fragment_count = _strict_int_label(labels, "verbatim_fragment_count")
+    return (
+        output_count == 0
+        and labels.get("fallback_preserved") is True
+        and labels.get("verbatim_attach_source") == "session_fallback"
+        and attachment_count is not None
+        and attachment_count > 0
+        and fragment_count is not None
+        and fragment_count > 0
+    )
+
+
+def _classify_floor_breach_events(
+    events: list[dict[str, Any]],
+) -> dict[str, list[dict[str, Any]]]:
+    fatal: list[dict[str, Any]] = []
+    preserved: list[dict[str, Any]] = []
+    for event in events:
+        if float(event.get("value") or 0.0) == 0.0:
+            continue
+        if _is_preserved_session_learn_floor_breach(event):
+            preserved.append(event)
+        else:
+            fatal.append(event)
+    return {"fatal": fatal, "preserved": preserved}
+
+
 def compute_exact_source_coverage(
     conn: sqlite3.Connection,
     expected_source_turns: dict[str, str],
@@ -1175,16 +1223,14 @@ def audit_pith_benchmark_db(
     """Fail-closed protocol audit for Pith-backed BEAM runs."""
     failures: list[str] = []
     with sqlite3.connect(db_path) as conn:
-        budget_floor_breaches = _metric_aggregate(conn, "learn_budget_floor_breaches", "SUM")
-        pipeline_floor_breaches = _metric_aggregate(conn, "session_learn_floor_breach", "SUM")
-        floor_values = [
-            value for value in (budget_floor_breaches, pipeline_floor_breaches) if value is not None
-        ]
-        metric_floor_breaches = max(floor_values) if floor_values else 0.0
         floor_breach_events = _metric_events(
             conn,
             {"learn_budget_floor_breaches", "session_learn_floor_breach"},
         )
+        floor_breach_classification = _classify_floor_breach_events(floor_breach_events)
+        fatal_floor_breach_events = floor_breach_classification["fatal"]
+        preserved_floor_breach_events = floor_breach_classification["preserved"]
+        metric_floor_breaches = sum(float(event.get("value") or 0.0) for event in fatal_floor_breach_events)
         min_budget_remaining = _metric_aggregate(conn, "learn_budget_remaining", "MIN")
 
         if metric_floor_breaches != 0:
@@ -1252,6 +1298,8 @@ def audit_pith_benchmark_db(
         "metrics": {
             "learn_budget_floor_breaches_sum": metric_floor_breaches,
             "learn_budget_floor_breach_events": floor_breach_events,
+            "fatal_learn_floor_breach_events": fatal_floor_breach_events,
+            "preserved_learn_floor_breach_events": preserved_floor_breach_events,
             "learn_budget_remaining_min": min_budget_remaining,
             "total_concepts": total_concepts,
             "temporal_anchored_concepts": temporal_anchored,

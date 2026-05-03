@@ -284,6 +284,136 @@ def test_audit_reports_session_learn_floor_breach_reproducer_events(tmp_path) ->
     assert all(event["labels"]["output_count"] == 0 for event in events)
 
 
+def _make_floor_breach_audit_db(db_path: Path, labels: dict, metric: str = "session_learn_floor_breach") -> None:
+    source = "The source customer chose the cobalt launch plan."
+    conn = sqlite3.connect(db_path)
+    conn.execute(
+        "CREATE TABLE metrics (id INTEGER PRIMARY KEY, timestamp TEXT, metric TEXT, value REAL, labels TEXT)"
+    )
+    conn.executemany(
+        "INSERT INTO metrics (timestamp, metric, value, labels) VALUES (?, ?, ?, ?)",
+        [
+            ("2026-05-03T04:53:29", metric, 1, json.dumps(labels)),
+            ("2026-05-03T04:53:30", "learn_budget_remaining", 999999, "{}"),
+        ],
+    )
+    conn.execute(
+        "CREATE TABLE concepts (summary TEXT, data TEXT, valid_from TEXT, original_date TEXT)"
+    )
+    conn.execute(
+        "INSERT INTO concepts VALUES (?, ?, ?, ?)",
+        (
+            source,
+            json.dumps(
+                {
+                    "signals": ["beam_source_message"],
+                    "metadata": {"benchmark_observation_date": "2024-01-02"},
+                }
+            ),
+            "2024-01-02T03:04:05+00:00",
+            "2024-01-02T03:04:05+00:00",
+        ),
+    )
+    conn.commit()
+    conn.close()
+
+
+def test_audit_classifies_structured_session_fallback_floor_breach_as_preserved(tmp_path) -> None:
+    db_path = tmp_path / "pith.db"
+    source = "The source customer chose the cobalt launch plan."
+    _make_floor_breach_audit_db(
+        db_path,
+        {
+            "input_count": 7,
+            "output_count": 0,
+            "created_count": 0,
+            "evolved_count": 0,
+            "duplicates_skipped": 5,
+            "concepts_skipped": 0,
+            "verbatim_attach_source": "session_fallback",
+            "verbatim_attachment_count": 3,
+            "verbatim_fragment_count": 3,
+            "fallback_preserved": True,
+        },
+    )
+
+    audit = audit_pith_benchmark_db(
+        str(db_path),
+        {"100K_0:7": source},
+        expected_observation_dates={"2024-01-02"},
+    )
+
+    assert audit["passed"] is True
+    assert audit["metrics"]["fatal_learn_floor_breach_events"] == []
+    assert len(audit["metrics"]["preserved_learn_floor_breach_events"]) == 1
+
+
+@pytest.mark.parametrize(
+    "labels",
+    [
+        {
+            "output_count": 0,
+            "fallback_preserved": "false",
+            "verbatim_attach_source": "session_fallback",
+            "verbatim_attachment_count": 3,
+            "verbatim_fragment_count": 3,
+        },
+        {
+            "output_count": 0,
+            "fallback_preserved": True,
+            "verbatim_attach_source": "session_fallback",
+            "verbatim_attachment_count": 3,
+            "verbatim_fragment_count": 0,
+        },
+        {
+            "output_count": 0,
+            "fallback_preserved": True,
+            "verbatim_attach_source": "session_fallback",
+            "verbatim_attachment_count": 0,
+            "verbatim_fragment_count": 3,
+        },
+        {
+            "output_count": 0,
+            "fallback_preserved": True,
+            "verbatim_attach_source": "orphan",
+            "verbatim_attachment_count": 3,
+            "verbatim_fragment_count": 3,
+        },
+        {
+            "output_count": 1,
+            "fallback_preserved": True,
+            "verbatim_attach_source": "session_fallback",
+            "verbatim_attachment_count": 3,
+            "verbatim_fragment_count": 3,
+        },
+        {
+            "output_count": 0,
+            "verbatim_attach_source": "session_fallback",
+            "verbatim_attachment_count": 3,
+            "verbatim_fragment_count": 3,
+        },
+    ],
+)
+def test_audit_rejects_floor_breach_preservation_false_positives(
+    tmp_path,
+    labels: dict,
+) -> None:
+    # ADVERSARIAL-FP: near-boundary labels must not downgrade fatal floor breaches.
+    db_path = tmp_path / "pith.db"
+    source = "The source customer chose the cobalt launch plan."
+    _make_floor_breach_audit_db(db_path, labels)
+
+    audit = audit_pith_benchmark_db(
+        str(db_path),
+        {"100K_0:7": source},
+        expected_observation_dates={"2024-01-02"},
+    )
+
+    assert "learn_budget_floor_breaches=1" in audit["failures"]
+    assert len(audit["metrics"]["fatal_learn_floor_breach_events"]) == 1
+    assert audit["metrics"]["preserved_learn_floor_breach_events"] == []
+
+
 def _make_protocol_db(db_path, concept_rows: list[tuple[str, str, str, str | None]]) -> None:
     conn = sqlite3.connect(db_path)
     conn.execute("CREATE TABLE metrics (metric TEXT, value REAL)")
