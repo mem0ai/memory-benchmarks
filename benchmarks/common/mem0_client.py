@@ -456,12 +456,18 @@ def format_search_results(search_results: list[dict]) -> tuple[list[dict], dict 
     if not search_results:
         return [], None
 
+    preserve_backend_order = False
     query_debug = None
     if isinstance(search_results, dict):
         query_debug = search_results.get("query_debug")
         search_results = search_results.get("results", [])
+        preserve_backend_order = bool(query_debug)
 
-    sorted_results = sorted(search_results, key=lambda x: x.get("score", 0), reverse=True)
+    sorted_results = (
+        list(search_results)
+        if preserve_backend_order
+        else sorted(search_results, key=lambda x: x.get("score", 0), reverse=True)
+    )
     formatted = []
     for r in sorted_results:
         entry: dict[str, Any] = {

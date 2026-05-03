@@ -1654,6 +1654,36 @@ def test_format_search_results_preserves_source_identity_for_diagnostics() -> No
     assert formatted[0]["metadata"]["beam_source_key"] == "100K_0:turn-1"
 
 
+def test_format_search_results_preserves_explicit_backend_order() -> None:
+    formatted, debug = format_search_results(
+        {
+            "query_debug": {
+                "strategy": "beam_source_set_assembly_v1",
+                "source_set_assembly": {
+                    "compiled_top_ranks": [2, 1],
+                },
+            },
+            "results": [
+                {
+                    "memory": "assembled contradiction source",
+                    "score": 0.2,
+                    "id": "assembled",
+                    "beam_source_key": "100K_13:50",
+                },
+                {
+                    "memory": "baseline high score source",
+                    "score": 0.9,
+                    "id": "baseline",
+                    "beam_source_key": "100K_13:72",
+                },
+            ],
+        }
+    )
+
+    assert debug["strategy"] == "beam_source_set_assembly_v1"
+    assert [item["beam_source_key"] for item in formatted] == ["100K_13:50", "100K_13:72"]
+
+
 def test_source_diagnostics_classifies_partial_and_absent_sources() -> None:
     partial = compute_source_rank_diagnostics(
         [{"memory": "alpha source appears here"}],
