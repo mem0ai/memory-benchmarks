@@ -67,6 +67,18 @@ def _is_complete_permutation(values: list[Any], expected_size: int) -> bool:
     return sorted(ranks) == list(range(1, expected_size + 1))
 
 
+def _translate_stored_rank(rank: Any, stored_order: list[int]) -> int | None:
+    if rank is None:
+        return None
+    try:
+        rank_int = int(rank)
+    except (TypeError, ValueError):
+        return None
+    if rank_int < 1 or rank_int > len(stored_order):
+        return None
+    return int(stored_order[rank_int - 1])
+
+
 def replay_candidate_surface(
     evaluation: dict[str, Any],
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], str]:
@@ -96,9 +108,12 @@ def replay_candidate_surface(
     original_source_ranks: list[dict[str, Any]] = []
     for source in source_ranks:
         converted = dict(source)
-        rank = source.get("rank")
-        if rank is not None:
-            converted["rank"] = int(stored_order[int(rank) - 1])
+        for rank_key in ("rank", "identity_rank", "snippet_rank"):
+            if rank_key in converted:
+                converted[rank_key] = _translate_stored_rank(
+                    converted.get(rank_key),
+                    stored_order,
+                )
         original_source_ranks.append(converted)
 
     return (

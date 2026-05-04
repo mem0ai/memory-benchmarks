@@ -515,6 +515,7 @@ def _assembly_trace(diagnostics: dict[str, Any], retrieval: dict[str, Any]) -> d
         "source_total": cutoff.get("source_total"),
         "complete": cutoff.get("complete"),
         "partial": cutoff.get("partial"),
+        "fallback_source_hits": cutoff.get("fallback_source_hits"),
         "source_set_debug_available": "source_set_assembly" in query_debug,
     }
 

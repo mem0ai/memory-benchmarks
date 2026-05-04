@@ -685,19 +685,18 @@ def _source_identity_matches(
     )
 
 
-def compute_source_absence_diagnostics(
+def _compute_source_presence_records(
     formatted_results: list[dict[str, Any]],
     expected_sources: list[dict[str, Any]],
     answer_cutoff: int,
-) -> dict[str, Any]:
-    """Classify expected-source absence using serving-visible source identity."""
+) -> tuple[list[dict[str, Any]], bool]:
+    """Build canonical per-source source-presence records for diagnostics."""
     candidate_identities = [_candidate_source_identity(result) for result in formatted_results]
     identity_available = any(candidate_identities)
     normalised_memories = [
         _normalise_text(str(result.get("memory", ""))) for result in formatted_results
     ]
-    per_source: list[dict[str, Any]] = []
-    by_state: dict[str, int] = defaultdict(int)
+    records: list[dict[str, Any]] = []
 
     for expected in expected_sources:
         identity_rank: int | None = None
@@ -720,27 +719,33 @@ def compute_source_absence_diagnostics(
                     )
                     break
 
+        source_hit_mode = "absent"
+        rank: int | None = None
         if identity_rank is not None and identity_rank <= answer_cutoff:
             state = "present_in_answer_window"
+            source_hit_mode = "identity"
             rank = identity_rank
         elif identity_rank is not None:
             state = "ranked_below_answer_cutoff"
+            source_hit_mode = "identity_below_cutoff"
             rank = identity_rank
-        elif snippet_rank is not None:
-            if snippet_identity:
-                state = "present_with_source_identity_mismatch"
-            else:
-                state = "present_without_source_identity"
+        elif snippet_rank is not None and not identity_available:
+            state = "source_identity_unavailable"
+            source_hit_mode = "snippet_fallback_no_identity"
             rank = snippet_rank
+        elif snippet_rank is not None:
+            state = (
+                "present_with_source_identity_mismatch"
+                if snippet_identity
+                else "present_without_source_identity"
+            )
+            source_hit_mode = "snippet_diagnostic_only"
         elif not identity_available:
             state = "source_identity_unavailable"
-            rank = None
         else:
             state = "absent_from_retrieval"
-            rank = None
 
-        by_state[state] += 1
-        per_source.append(
+        records.append(
             {
                 "source_key": expected.get("source_key", ""),
                 "source_id": expected.get("source_id", ""),
@@ -750,13 +755,56 @@ def compute_source_absence_diagnostics(
                 "identity_rank": identity_rank,
                 "snippet_rank": snippet_rank,
                 "snippet_identity": snippet_identity if snippet_rank is not None else {},
+                "in_answer_cutoff": rank is not None and rank <= answer_cutoff,
+                "source_hit_mode": source_hit_mode,
             }
         )
+
+    return records, identity_available
+
+
+def compute_source_absence_diagnostics(
+    formatted_results: list[dict[str, Any]],
+    expected_sources: list[dict[str, Any]],
+    answer_cutoff: int,
+) -> dict[str, Any]:
+    """Classify expected-source absence using serving-visible source identity."""
+    records, identity_available = _compute_source_presence_records(
+        formatted_results,
+        expected_sources,
+        answer_cutoff,
+    )
+    by_state: dict[str, int] = defaultdict(int)
+    for record in records:
+        by_state[str(record.get("state", "unknown"))] += 1
 
     return {
         "identity_available": identity_available,
         "by_state": dict(sorted(by_state.items())),
-        "per_source": per_source,
+        "per_source": records,
+    }
+
+
+def _cutoff_from_source_records(records: list[dict[str, Any]], cutoff: int) -> dict[str, Any]:
+    source_total = len(records)
+    hits = sum(
+        1
+        for record in records
+        if record.get("rank") is not None and int(record["rank"]) <= cutoff
+    )
+    fallback_hits = sum(
+        1
+        for record in records
+        if record.get("source_hit_mode") == "snippet_fallback_no_identity"
+        and record.get("rank") is not None
+        and int(record["rank"]) <= cutoff
+    )
+    return {
+        "source_hits": hits,
+        "source_total": source_total,
+        "complete": source_total > 0 and hits == source_total,
+        "partial": 0 < hits < source_total,
+        "fallback_source_hits": fallback_hits,
     }
 
 
@@ -765,49 +813,24 @@ def compute_source_rank_diagnostics(
     expected_sources: list[dict[str, Any]],
     answer_cutoff: int,
 ) -> dict[str, Any]:
-    """Compute exact-source rank diagnostics without changing retrieval output."""
-    normalised_memories = [
-        _normalise_text(str(result.get("memory", ""))) for result in formatted_results
-    ]
-    source_ranks: list[dict[str, Any]] = []
-    for expected in expected_sources:
-        snippet = expected.get("snippet", "")
-        rank: int | None = None
-        if snippet:
-            for idx, memory in enumerate(normalised_memories, start=1):
-                if snippet in memory:
-                    rank = idx
-                    break
-        source_ranks.append(
-            {
-                "source_key": expected.get("source_key", ""),
-                "source_id": expected.get("source_id", ""),
-                "ref_index": expected.get("ref_index"),
-                "rank": rank,
-                "in_answer_cutoff": rank is not None and rank <= answer_cutoff,
-            }
-        )
-
+    """Compute source rank diagnostics from canonical source-presence records."""
+    source_ranks, identity_available = _compute_source_presence_records(
+        formatted_results,
+        expected_sources,
+        answer_cutoff,
+    )
     source_ref_count = len(expected_sources)
     unique_source_count = len({item.get("source_key", "") for item in expected_sources})
     cutoff_values = sorted({answer_cutoff, *SOURCE_DIAGNOSTIC_CUTOFFS})
-    cutoffs: dict[str, dict[str, Any]] = {}
-    for cutoff in cutoff_values:
-        hits = sum(1 for item in source_ranks if item["rank"] is not None and item["rank"] <= cutoff)
-        cutoffs[cutoff_label(cutoff)] = {
-            "source_hits": hits,
-            "source_total": source_ref_count,
-            "complete": source_ref_count > 0 and hits == source_ref_count,
-            "partial": 0 < hits < source_ref_count,
-        }
-
-    all_hits = sum(1 for item in source_ranks if item["rank"] is not None)
-    cutoffs["all"] = {
-        "source_hits": all_hits,
-        "source_total": source_ref_count,
-        "complete": source_ref_count > 0 and all_hits == source_ref_count,
-        "partial": 0 < all_hits < source_ref_count,
+    cutoffs = {
+        cutoff_label(cutoff): _cutoff_from_source_records(source_ranks, cutoff)
+        for cutoff in cutoff_values
     }
+    all_cutoff = max(
+        [int(item["rank"]) for item in source_ranks if item.get("rank") is not None],
+        default=0,
+    )
+    cutoffs["all"] = _cutoff_from_source_records(source_ranks, all_cutoff)
 
     answer_label = cutoff_label(answer_cutoff)
     retrieval_root_cause = _classify_retrieval_root_cause(
@@ -815,11 +838,9 @@ def compute_source_rank_diagnostics(
         cutoffs["all"],
         source_ref_count,
     )
-    absence_diagnostics = compute_source_absence_diagnostics(
-        formatted_results,
-        expected_sources,
-        answer_cutoff,
-    )
+    by_state: dict[str, int] = defaultdict(int)
+    for record in source_ranks:
+        by_state[str(record.get("state", "unknown"))] += 1
     return {
         "answer_cutoff": answer_label,
         "source_ref_count": source_ref_count,
@@ -827,7 +848,11 @@ def compute_source_rank_diagnostics(
         "duplicate_source_refs": source_ref_count - unique_source_count,
         "cutoffs": cutoffs,
         "source_ranks": source_ranks,
-        "source_absence_diagnostics": absence_diagnostics,
+        "source_absence_diagnostics": {
+            "identity_available": identity_available,
+            "by_state": dict(sorted(by_state.items())),
+            "per_source": source_ranks,
+        },
         "retrieval_root_cause": retrieval_root_cause,
         "post_score_root_cause": None,
     }
@@ -853,10 +878,19 @@ def compute_source_diagnostics_summary(
         for label, cutoff_diag in (diagnostics.get("cutoffs") or {}).items():
             aggregate = source_hits_by_cutoff.setdefault(
                 label,
-                {"hits": 0, "total": 0, "complete_questions": 0, "partial_questions": 0},
+                {
+                    "hits": 0,
+                    "total": 0,
+                    "complete_questions": 0,
+                    "partial_questions": 0,
+                    "fallback_source_hits": 0,
+                },
             )
             aggregate["hits"] += int(cutoff_diag.get("source_hits", 0) or 0)
             aggregate["total"] += int(cutoff_diag.get("source_total", 0) or 0)
+            aggregate["fallback_source_hits"] += int(
+                cutoff_diag.get("fallback_source_hits", 0) or 0
+            )
             if cutoff_diag.get("complete"):
                 aggregate["complete_questions"] += 1
             if cutoff_diag.get("partial"):
@@ -911,6 +945,7 @@ def evaluate_source_recall_gate(
     per_question: list[dict[str, Any]] = []
     fallback_count = 0
     fallback_status = "KNOWN"
+    fallback_source_hits = 0
 
     for evaluation in evaluations:
         diagnostics = evaluation.get("source_diagnostics") or {}
@@ -926,6 +961,8 @@ def evaluate_source_recall_gate(
         if status == "UNKNOWN":
             fallback_status = "UNKNOWN"
         failures.extend(status_failures)
+        row_fallback_hits = int(cutoff_diag.get("fallback_source_hits", 0) or 0)
+        fallback_source_hits += row_fallback_hits
         per_question.append(
             {
                 "question_id": evaluation.get("question_id", ""),
@@ -937,6 +974,7 @@ def evaluate_source_recall_gate(
                 "source_hits_top_10": int(cutoff_diag.get("source_hits", 0) or 0),
                 "source_total_top_10": int(cutoff_diag.get("source_total", 0) or 0),
                 "complete_top_10": bool(cutoff_diag.get("complete")),
+                "fallback_source_hits_top_10": row_fallback_hits,
                 "fallback_status": status,
             }
         )
@@ -964,6 +1002,8 @@ def evaluate_source_recall_gate(
         failures.append(
             f"source_set_fallbacks={fallback_count} > {max_source_set_fallbacks}"
         )
+    if fallback_source_hits:
+        failures.append(f"fallback_source_hits_top_10={fallback_source_hits} > 0")
 
     return {
         "required": True,
@@ -977,6 +1017,7 @@ def evaluate_source_recall_gate(
             "source_hits_top_10": source_hits,
             "source_total_top_10": source_total,
             "complete_questions_top_10": complete_questions,
+            "fallback_source_hits_top_10": fallback_source_hits,
             "total_questions": len(evaluations),
             "source_set_fallbacks": fallback_count,
             "fallback_status": fallback_status,

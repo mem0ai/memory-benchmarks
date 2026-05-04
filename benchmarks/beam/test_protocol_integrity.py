@@ -2108,6 +2108,42 @@ def test_replay_candidate_surface_reconstructs_pre_pack_order() -> None:
     assert source_ranks[1]["rank"] is None
 
 
+def test_replay_source_context_pack_uses_canonical_rank_for_new_artifacts() -> None:
+    evaluation = {
+        "retrieval": {
+            "search_results": [
+                {"id": "post-first-original-third"},
+                {"id": "post-second-original-first"},
+                {"id": "post-third-original-second"},
+            ],
+            "query_debug": {
+                "source_context_pack": {
+                    "ordered_original_ranks": [3, 1, 2],
+                }
+            },
+        },
+        "source_diagnostics": {
+            "source_ranks": [
+                {
+                    "rank": 1,
+                    "identity_rank": 1,
+                    "snippet_rank": 2,
+                    "source_hit_mode": "identity",
+                    "source_key": "100K_0:source",
+                }
+            ],
+        },
+    }
+
+    _candidates, source_ranks, replay_surface = replay_candidate_surface(evaluation)
+
+    assert replay_surface == "reconstructed_pre_pack"
+    assert source_ranks[0]["rank"] == 3
+    assert source_ranks[0]["identity_rank"] == 3
+    assert source_ranks[0]["snippet_rank"] == 1
+    assert source_ranks[0]["source_hit_mode"] == "identity"
+
+
 def test_replay_acceptance_enforces_thresholds_and_no_regression() -> None:
     result = {
         "summary": {
@@ -2359,6 +2395,119 @@ def test_source_absence_diagnostics_separates_identity_mismatch_from_absence() -
     assert diagnostics["per_source"][0]["snippet_identity"]["beam_source_key"] == "100K_2:121"
 
 
+def test_source_diagnostics_counts_identity_present_without_snippet_as_hit() -> None:
+    diagnostics = compute_source_rank_diagnostics(
+        [
+            {
+                "memory": "paraphrased source alpha",
+                "beam_source_key": "100K_3:1",
+                "beam_source_turn_id": "1",
+            },
+            {
+                "memory": "paraphrased source beta without exact snippet",
+                "beam_source_key": "100K_3:2",
+                "beam_source_turn_id": "2",
+            },
+        ],
+        [
+            {
+                "source_key": "100K_3:1",
+                "source_id": "1",
+                "ref_index": 0,
+                "snippet": "alpha exact text missing",
+            },
+            {
+                "source_key": "100K_3:2",
+                "source_id": "2",
+                "ref_index": 1,
+                "snippet": "beta exact text missing",
+            },
+        ],
+        answer_cutoff=10,
+    )
+
+    assert diagnostics["cutoffs"]["top_10"]["complete"] is True
+    assert diagnostics["cutoffs"]["top_10"]["source_hits"] == 2
+    assert [item["rank"] for item in diagnostics["source_ranks"]] == [1, 2]
+    assert [item["source_hit_mode"] for item in diagnostics["source_ranks"]] == [
+        "identity",
+        "identity",
+    ]
+
+
+def test_source_diagnostics_does_not_count_wrong_identity_snippet_as_hit() -> None:
+    results = [
+        {
+            "memory": "the wrong-identity snippet appears here",
+            "beam_source_key": "100K_4:wrong",
+            "beam_source_turn_id": "wrong",
+        }
+    ] + [
+        {
+            "memory": f"filler candidate {idx}",
+            "beam_source_key": f"100K_4:filler-{idx}",
+            "beam_source_turn_id": f"filler-{idx}",
+        }
+        for idx in range(49)
+    ] + [
+        {
+            "memory": "paraphrased true source appears below top 50",
+            "beam_source_key": "100K_4:true",
+            "beam_source_turn_id": "true",
+        }
+    ]
+
+    diagnostics = compute_source_rank_diagnostics(
+        results,
+        [
+            {
+                "source_key": "100K_4:true",
+                "source_id": "true",
+                "ref_index": 0,
+                "snippet": "the wrong-identity snippet appears here",
+            }
+        ],
+        answer_cutoff=10,
+    )
+
+    source = diagnostics["source_ranks"][0]
+    assert diagnostics["cutoffs"]["top_10"]["source_hits"] == 0
+    assert diagnostics["cutoffs"]["all"]["complete"] is True
+    assert source["rank"] == 51
+    assert source["identity_rank"] == 51
+    assert source["snippet_rank"] == 1
+    assert source["source_hit_mode"] == "identity_below_cutoff"
+    assert source["snippet_identity"]["beam_source_key"] == "100K_4:wrong"
+
+
+def test_source_diagnostics_counts_alias_identity_as_hit() -> None:
+    diagnostics = compute_source_rank_diagnostics(
+        [
+            {
+                "memory": "assistant answer with source alias",
+                "beam_source_key": "100K_5:assistant",
+                "beam_source_turn_id": "assistant",
+                "beam_source_aliases": [
+                    {"beam_source_key": "100K_5:user", "beam_source_turn_id": "user"}
+                ],
+            }
+        ],
+        [
+            {
+                "source_key": "100K_5:user",
+                "source_id": "user",
+                "ref_index": 0,
+                "snippet": "source text not present",
+            }
+        ],
+        answer_cutoff=10,
+    )
+
+    assert diagnostics["cutoffs"]["top_10"]["complete"] is True
+    assert diagnostics["source_ranks"][0]["rank"] == 1
+    assert diagnostics["source_ranks"][0]["source_hit_mode"] == "identity"
+
+
 def test_format_search_results_preserves_source_identity_for_diagnostics() -> None:
     formatted, _debug = format_search_results(
         [
@@ -2504,6 +2653,46 @@ def test_source_diagnostics_summary_aggregates_root_causes() -> None:
     assert summary["by_retrieval_root_cause"]["RANKED_BELOW_ANSWER_CUTOFF"] == 1
     assert summary["by_post_score_root_cause"]["COMPLETE_IN_ANSWER_CONTEXT_FAIL"] == 1
     assert summary["source_hits_by_cutoff"]["top_10"]["complete_questions"] == 1
+
+
+def test_source_diagnostics_summary_matches_per_source_records() -> None:
+    evaluations = [
+        {
+            "question_type": "temporal_reasoning",
+            "source_diagnostics": compute_source_rank_diagnostics(
+                [
+                    {"memory": "alpha source text"},
+                    {"memory": "beta source text"},
+                ],
+                [
+                    {"source_key": "100K_6:1", "snippet": "alpha source text"},
+                    {"source_key": "100K_6:2", "snippet": "missing source text"},
+                ],
+                answer_cutoff=10,
+            ),
+        },
+        {
+            "question_type": "temporal_reasoning",
+            "source_diagnostics": compute_source_rank_diagnostics(
+                [{"memory": "fallback-only source text"}],
+                [{"source_key": "100K_6:3", "snippet": "fallback-only source text"}],
+                answer_cutoff=10,
+            ),
+        },
+    ]
+
+    summary = compute_source_diagnostics_summary(evaluations)
+    expected_hits = sum(
+        1
+        for evaluation in evaluations
+        for record in evaluation["source_diagnostics"]["source_ranks"]
+        if record["rank"] is not None and record["rank"] <= 10
+    )
+
+    top_10 = summary["source_hits_by_cutoff"]["top_10"]
+    assert top_10["hits"] == expected_hits
+    assert top_10["total"] == 3
+    assert top_10["fallback_source_hits"] == 2
 
 
 def test_pith_benchmark_env_gate_fails_closed_and_can_waive() -> None:

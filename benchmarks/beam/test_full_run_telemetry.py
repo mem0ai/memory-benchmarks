@@ -60,6 +60,9 @@ def _evaluation(
                     "source_key": "100K_0:1",
                     "source_id": "1",
                     "rank": 11,
+                    "identity_rank": 11,
+                    "snippet_rank": None,
+                    "source_hit_mode": "identity_below_cutoff",
                     "in_answer_cutoff": False,
                 }
             ],
@@ -69,6 +72,7 @@ def _evaluation(
                     "source_total": 1,
                     "complete": False,
                     "partial": False,
+                    "fallback_source_hits": 0,
                 }
             },
             "retrieval_root_cause": retrieval_root,
@@ -100,6 +104,22 @@ def test_question_telemetry_labels_ranking_miss_without_mutation() -> None:
     assert row["failure_analysis"]["product_primitives"] == ["temporal_reasoning"]
     assert row["cost_latency"]["answer_latency_ms"] == 100.0
     assert row["cost_latency"]["judge_latency_ms"] == 50.0
+
+
+def test_full_run_telemetry_includes_source_hit_mode_and_snippet_rank() -> None:
+    evaluation = _evaluation()
+    source_rank = evaluation["source_diagnostics"]["source_ranks"][0]
+    source_rank["snippet_rank"] = 8
+    source_rank["source_hit_mode"] = "snippet_diagnostic_only"
+    evaluation["source_diagnostics"]["cutoffs"]["top_10"]["fallback_source_hits"] = 1
+
+    row = build_question_telemetry(evaluation, telemetry_level="full")
+
+    trace_rank = row["retrieval"]["source_ranks"][0]
+    assert trace_rank["source_hit_mode"] == "snippet_diagnostic_only"
+    assert trace_rank["identity_rank"] == 11
+    assert trace_rank["snippet_rank"] == 8
+    assert row["assembly"]["fallback_source_hits"] == 1
 
 
 def test_question_telemetry_labels_retrieval_absent() -> None:

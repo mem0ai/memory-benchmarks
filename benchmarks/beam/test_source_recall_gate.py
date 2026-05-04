@@ -15,6 +15,7 @@ def _evaluation(
     hits: int,
     total: int,
     complete: bool,
+    fallback_source_hits: int = 0,
     source_set_debug: dict | None = None,
 ) -> dict:
     retrieval: dict = {"search_results": []}
@@ -36,6 +37,7 @@ def _evaluation(
                     "source_total": total,
                     "complete": complete,
                     "partial": 0 < hits < total,
+                    "fallback_source_hits": fallback_source_hits,
                 }
             },
         },
@@ -142,6 +144,30 @@ def test_source_recall_gate_fails_on_source_set_fallback() -> None:
 
     assert gate["status"] == "FAILED"
     assert "source_set_fallbacks=1 > 0" in gate["failures"]
+
+
+def test_source_recall_gate_fails_on_fallback_source_hits() -> None:
+    gate = evaluate_source_recall_gate(
+        [
+            _evaluation(
+                "q0",
+                hits=1,
+                total=1,
+                complete=True,
+                fallback_source_hits=1,
+                source_set_debug={"strategy": "beam_source_set_assembly_v1"},
+            )
+        ],
+        min_source_hits_top_10=1,
+        min_complete_source_questions_top_10=1,
+        max_source_set_fallbacks=0,
+        require_source_set_assembly=True,
+    )
+
+    assert gate["status"] == "FAILED"
+    assert gate["actuals"]["fallback_source_hits_top_10"] == 1
+    assert gate["per_question"][0]["fallback_source_hits_top_10"] == 1
+    assert "fallback_source_hits_top_10=1 > 0" in gate["failures"]
 
 
 class _FakeMem0:
