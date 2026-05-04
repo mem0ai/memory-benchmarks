@@ -12,7 +12,11 @@ from pathlib import Path
 from typing import Any
 
 from benchmarks.common.pith_client import PithClient
-from benchmarks.beam.source_set_assembly import assemble_beam_source_set_context
+from benchmarks.beam.source_set_assembly import (
+    assemble_beam_source_set_context,
+    choose_beam_answer_window_challenger,
+    evaluate_beam_answer_window_metrics_for_candidates,
+)
 
 SOURCE_SET_REPLAY_FOCUS_CATEGORIES = (
     "RETRIEVAL_ABSENT_ALL_CANDIDATES",
@@ -138,6 +142,39 @@ def replay_evaluation(
             answer_window,
             len(candidates),
         )
+        packer_reranked, packer_debug = PithClient._beam_pack_answer_window(
+            candidates,
+            str(evaluation.get("question", "")),
+            str(evaluation.get("question_type", "unknown")),
+            answer_window,
+            len(candidates),
+        )
+        source_set_metrics = evaluate_beam_answer_window_metrics_for_candidates(
+            candidates,
+            str(evaluation.get("question", "")),
+            str(evaluation.get("question_type", "unknown")),
+            debug.get("ordered_original_ranks", []),
+            answer_window,
+        )
+        packer_metrics = evaluate_beam_answer_window_metrics_for_candidates(
+            candidates,
+            str(evaluation.get("question", "")),
+            str(evaluation.get("question_type", "unknown")),
+            packer_debug.get("ordered_original_ranks", []),
+            answer_window,
+        )
+        challenger_debug = choose_beam_answer_window_challenger(
+            debug,
+            packer_debug,
+            source_set_metrics,
+            packer_metrics,
+        )
+        debug["answer_window_challenger"] = challenger_debug
+        if challenger_debug["decision"] == "packer_promoted":
+            reranked = packer_reranked
+            debug["packer_challenger_debug"] = packer_debug
+            debug["ordered_original_ranks"] = packer_debug.get("ordered_original_ranks", [])
+            debug["selected_reasons"] = packer_debug.get("selected_reasons", [])
     else:
         reranked, debug = PithClient._beam_pack_answer_window(
             candidates,

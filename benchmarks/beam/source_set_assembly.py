@@ -594,6 +594,29 @@ def _source_group_key(candidate: dict[str, Any]) -> str:
     return _source_group_key_from_identity(str(candidate.get("beam_source_key", "") or ""))
 
 
+def _source_marker_signal(candidate: dict[str, Any]) -> bool:
+    memory = str(candidate.get("memory", "") or "").lower()
+    return "->->" in memory or "[observed:" in memory or "time anchor" in memory
+
+
+def _indexes_from_ordered_ranks(
+    ordered_original_ranks: list[int],
+    candidates: list[dict[str, Any]],
+    answer_window: int,
+) -> list[int]:
+    indexes: list[int] = []
+    seen: set[int] = set()
+    for rank in ordered_original_ranks:
+        index = int(rank) - 1
+        if index < 0 or index >= len(candidates) or index in seen:
+            continue
+        indexes.append(index)
+        seen.add(index)
+        if len(indexes) >= answer_window:
+            break
+    return indexes
+
+
 def _window_metrics(
     indexes: list[int],
     candidates: list[dict[str, Any]],
@@ -645,6 +668,168 @@ def _window_metrics(
         "non_singleton_bundle_count": len(non_singleton_bundles),
         "best_required_bundle_score": max((bundle.score for bundle in required_bundles), default=0.0),
         "best_bundle_score": max((bundle.score for bundle in non_singleton_bundles), default=0.0),
+    }
+
+
+def evaluate_beam_source_window_metrics(
+    ordered_original_ranks: list[int],
+    candidates: list[dict[str, Any]],
+    coverage_by_index: dict[int, BeamCandidateCoverage],
+    required_slots: set[str],
+    required_bundle_types: set[str],
+    bundles: list[BeamSourceSetBundle],
+    answer_window: int,
+) -> dict[str, Any]:
+    """Evaluate serving-visible source evidence in an answer window."""
+    indexes = _indexes_from_ordered_ranks(ordered_original_ranks, candidates, answer_window)
+    metrics = _window_metrics(
+        indexes,
+        candidates,
+        bundles,
+        coverage_by_index,
+        required_slots,
+        required_bundle_types,
+    )
+    baseline_indexes = list(range(min(answer_window, len(candidates))))
+    selected_set = set(indexes)
+    displaced_baseline_ranks = [
+        index + 1 for index in baseline_indexes if index not in selected_set
+    ]
+    source_marker_count = sum(
+        1
+        for index in indexes
+        if index < len(candidates) and _source_marker_signal(candidates[index])
+    )
+    anchor_hit_count = sum(
+        len(
+            (
+                coverage_by_index.get(index)
+                or BeamCandidateCoverage(index, (), 0.0, {})
+            ).evidence_features.get("anchors", [])
+            or []
+        )
+        for index in indexes
+    )
+    return {
+        **metrics,
+        "source_marker_count": source_marker_count,
+        "anchor_hit_count": anchor_hit_count,
+        "required_slot_count": len(required_slots),
+        "displaced_baseline_ranks": displaced_baseline_ranks,
+        "displaced_high_confidence_count": sum(
+            1
+            for rank in displaced_baseline_ranks
+            if float(candidates[rank - 1].get("score", 0.0) or 0.0) >= 0.7
+        ),
+        "ordered_original_ranks": [index + 1 for index in indexes],
+    }
+
+
+def evaluate_beam_answer_window_metrics_for_candidates(
+    candidates: list[dict[str, Any]],
+    query: str,
+    question_type: str,
+    ordered_original_ranks: list[int],
+    answer_window: int,
+    facets: list[tuple[str, str]] | tuple[tuple[str, str], ...] | None = None,
+) -> dict[str, Any]:
+    """Build compiler evidence and score an answer-window order."""
+    plan = build_beam_retrieval_plan(query, question_type, answer_window, facets=facets)
+    slots = build_evidence_slots(plan, extract_query_anchors(query))
+    atoms = extract_evidence_atoms(candidates, query)
+    coverage = compute_all_candidate_coverage(atoms, slots)
+    coverage_by_index = {
+        item.candidate_index: item
+        for item in coverage
+        if item.candidate_index < len(candidates)
+    }
+    required_slots = {
+        slot_id
+        for item in coverage_by_index.values()
+        for slot_id in item.slot_ids
+        if not slot_id.endswith("_context")
+    }
+    bundles = build_beam_source_set_bundles(candidates, atoms, plan)
+    return evaluate_beam_source_window_metrics(
+        ordered_original_ranks,
+        candidates,
+        coverage_by_index,
+        required_slots,
+        set(plan.required_relations),
+        bundles,
+        answer_window,
+    )
+
+
+def choose_beam_answer_window_challenger(
+    source_set_debug: dict[str, Any],
+    packer_debug: dict[str, Any],
+    source_set_metrics: dict[str, Any],
+    packer_metrics: dict[str, Any],
+) -> dict[str, Any]:
+    """Choose whether a serving-visible packer window should replace source-set order."""
+    decision = "source_set_preserved"
+    reason = "source_set_metrics_preserved"
+    if packer_metrics["covered_required_slots"] < source_set_metrics["covered_required_slots"]:
+        reason = "required_slot_regression"
+    elif (
+        packer_metrics["displaced_high_confidence_count"]
+        > source_set_metrics["displaced_high_confidence_count"]
+        and packer_metrics["source_identity_count"]
+        <= source_set_metrics["source_identity_count"]
+        and packer_metrics.get("source_marker_count", 0)
+        <= source_set_metrics.get("source_marker_count", 0)
+        and packer_metrics.get("anchor_hit_count", 0)
+        <= source_set_metrics.get("anchor_hit_count", 0)
+    ):
+        reason = "high_confidence_displacement_without_identity_gain"
+    elif (
+        packer_metrics["required_relation_bundle_count"]
+        > source_set_metrics["required_relation_bundle_count"]
+    ):
+        decision = "packer_promoted"
+        reason = "required_relation_bundle_improved"
+    elif (
+        packer_metrics["source_identity_count"]
+        >= source_set_metrics["source_identity_count"] + 2
+    ):
+        decision = "packer_promoted"
+        reason = "source_identity_count_improved_by_two"
+    elif (
+        packer_metrics["source_identity_count"]
+        >= source_set_metrics["source_identity_count"] + 1
+        and packer_metrics["source_group_count"] >= source_set_metrics["source_group_count"]
+    ):
+        decision = "packer_promoted"
+        reason = "source_identity_count_improved"
+    elif (
+        packer_metrics["required_relation_bundle_count"]
+        >= source_set_metrics["required_relation_bundle_count"]
+        and packer_metrics["source_identity_count"] >= source_set_metrics["source_identity_count"]
+        and packer_metrics["source_group_count"] >= source_set_metrics["source_group_count"]
+        and packer_metrics.get("source_marker_count", 0)
+        > source_set_metrics.get("source_marker_count", 0)
+        and packer_metrics.get("anchor_hit_count", 0)
+        > source_set_metrics.get("anchor_hit_count", 0)
+    ):
+        decision = "packer_promoted"
+        reason = "source_marker_anchor_evidence_improved"
+
+    selected_order = (
+        packer_debug.get("ordered_original_ranks", [])
+        if decision == "packer_promoted"
+        else source_set_debug.get("ordered_original_ranks", [])
+    )
+    return {
+        "enabled": True,
+        "decision": decision,
+        "reason": reason,
+        "source_set_metrics": source_set_metrics,
+        "packer_metrics": packer_metrics,
+        "source_set_ordered_original_ranks": source_set_debug.get("ordered_original_ranks", []),
+        "packer_ordered_original_ranks": packer_debug.get("ordered_original_ranks", []),
+        "selected_ordered_original_ranks": selected_order,
+        "used_gold": False,
     }
 
 
@@ -838,16 +1023,30 @@ def compile_beam_answer_context(
     }
     covered_slots: set[str] = set()
 
-    if required_slots and required_slots <= baseline_covered_slots:
-        required_bundle_types = set(plan.required_relations)
-        baseline_metrics = _window_metrics(
-            baseline_indexes,
-            candidates,
-            bundles,
-            coverage_by_index,
-            required_slots,
-            required_bundle_types,
+    required_bundle_types = set(plan.required_relations)
+    baseline_metrics = _window_metrics(
+        baseline_indexes,
+        candidates,
+        bundles,
+        coverage_by_index,
+        required_slots,
+        required_bundle_types,
+    )
+    baseline_source_sufficient = True
+    if plan.question_type == "contradiction_resolution":
+        baseline_source_sufficient = (
+            baseline_metrics["required_relation_bundle_count"] > 0
+            or (
+                baseline_metrics["source_identity_count"] >= 2
+                and baseline_metrics["source_group_count"] > 1
+            )
         )
+
+    if (
+        required_slots
+        and required_slots <= baseline_covered_slots
+        and baseline_source_sufficient
+    ):
         challenger_indexes, challenger_reason_labels = _build_source_set_challenger(
             candidates,
             bundles,

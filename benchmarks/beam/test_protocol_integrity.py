@@ -31,15 +31,20 @@ from benchmarks.beam.replay_source_context_pack import (
     evaluate_saved_rank_labels,
     replay_candidate_surface,
     replay_evaluation,
+    replay_file,
     summarize_replay_category_deltas,
 )
 from benchmarks.beam.source_set_assembly import (
+    BeamCandidateCoverage,
     _challenger_beats_baseline,
     assemble_beam_source_set_context,
     build_evidence_slots,
     build_beam_retrieval_plan,
     build_beam_source_set_bundles,
+    choose_beam_answer_window_challenger,
+    compile_beam_answer_context,
     compute_all_candidate_coverage,
+    evaluate_beam_answer_window_metrics_for_candidates,
     extract_evidence_atoms,
     extract_query_anchors,
 )
@@ -1649,6 +1654,190 @@ def test_source_set_challenger_does_not_collapse_source_group_diversity() -> Non
     assert _challenger_beats_baseline(baseline, challenger) is False
 
 
+def test_answer_window_challenger_promotes_rank_debt_pair() -> None:
+    source_set_metrics = {
+        "covered_required_slots": 2,
+        "required_relation_bundle_count": 0,
+        "source_identity_count": 1,
+        "source_group_count": 1,
+        "displaced_high_confidence_count": 0,
+    }
+    packer_metrics = {
+        "covered_required_slots": 2,
+        "required_relation_bundle_count": 0,
+        "source_identity_count": 3,
+        "source_group_count": 1,
+        "displaced_high_confidence_count": 1,
+    }
+
+    decision = choose_beam_answer_window_challenger(
+        {"ordered_original_ranks": list(range(1, 11))},
+        {"ordered_original_ranks": [21, 22, *range(1, 9)]},
+        source_set_metrics,
+        packer_metrics,
+    )
+
+    assert decision["decision"] == "packer_promoted"
+    assert decision["reason"] == "source_identity_count_improved_by_two"
+    assert decision["selected_ordered_original_ranks"][:2] == [21, 22]
+    assert decision["used_gold"] is False
+
+
+def test_answer_window_challenger_rejects_required_slot_regression() -> None:
+    decision = choose_beam_answer_window_challenger(
+        {"ordered_original_ranks": list(range(1, 11))},
+        {"ordered_original_ranks": [12, *range(1, 10)]},
+        {
+            "covered_required_slots": 2,
+            "required_relation_bundle_count": 1,
+            "source_identity_count": 2,
+            "source_group_count": 2,
+            "displaced_high_confidence_count": 0,
+        },
+        {
+            "covered_required_slots": 1,
+            "required_relation_bundle_count": 1,
+            "source_identity_count": 5,
+            "source_group_count": 2,
+            "displaced_high_confidence_count": 0,
+        },
+    )
+
+    assert decision["decision"] == "source_set_preserved"
+    assert decision["reason"] == "required_slot_regression"
+
+
+def test_answer_window_challenger_rejects_wrong_identity_count() -> None:
+    decision = choose_beam_answer_window_challenger(
+        {"ordered_original_ranks": list(range(1, 11))},
+        {"ordered_original_ranks": [12, *range(1, 10)]},
+        {
+            "covered_required_slots": 2,
+            "required_relation_bundle_count": 1,
+            "source_identity_count": 2,
+            "source_group_count": 2,
+            "displaced_high_confidence_count": 0,
+        },
+        {
+            "covered_required_slots": 2,
+            "required_relation_bundle_count": 1,
+            "source_identity_count": 3,
+            "source_group_count": 1,
+            "displaced_high_confidence_count": 0,
+        },
+    )
+
+    assert decision["decision"] == "source_set_preserved"
+    assert decision["reason"] == "source_set_metrics_preserved"
+
+
+def test_answer_window_challenger_promotes_marker_anchor_evidence() -> None:
+    decision = choose_beam_answer_window_challenger(
+        {"ordered_original_ranks": list(range(1, 11))},
+        {"ordered_original_ranks": [2, 1, 22, 6, 18, 10, 8, 7, 5, 32]},
+        {
+            "covered_required_slots": 1,
+            "required_relation_bundle_count": 0,
+            "source_identity_count": 10,
+            "source_group_count": 1,
+            "source_marker_count": 9,
+            "anchor_hit_count": 16,
+            "displaced_high_confidence_count": 0,
+        },
+        {
+            "covered_required_slots": 1,
+            "required_relation_bundle_count": 0,
+            "source_identity_count": 10,
+            "source_group_count": 1,
+            "source_marker_count": 10,
+            "anchor_hit_count": 22,
+            "displaced_high_confidence_count": 3,
+        },
+    )
+
+    assert decision["decision"] == "packer_promoted"
+    assert decision["reason"] == "source_marker_anchor_evidence_improved"
+
+
+def test_contradiction_passthru_requires_source_identity_or_relation_bundle() -> None:
+    candidates = [_candidate(0, ["raw"]), _candidate(1, ["raw"])]
+    plan = build_beam_retrieval_plan(
+        "Did the Alpha rollout pass or fail?",
+        "contradiction_resolution",
+        answer_window=2,
+    )
+    coverage = [
+        BeamCandidateCoverage(0, ("target_claim",), 1.0, {}),
+        BeamCandidateCoverage(1, ("counterclaim",), 1.0, {}),
+    ]
+
+    _reranked, debug = compile_beam_answer_context(
+        candidates,
+        bundles=[],
+        plan=plan,
+        return_limit=2,
+        candidate_coverage=coverage,
+    )
+
+    assert debug["compiler_passthru_reason"] is None
+    assert debug["non_regression_guard_triggered"] is False
+
+
+def test_absent_source_row_no_gold_insertion() -> None:
+    candidates = [_candidate(i, ["raw"]) for i in range(12)]
+    poisoned = [
+        {
+            **candidate,
+            "expected_sources": ["100K_0:66"],
+            "source_rank": 66,
+            "rubric": "oracle",
+            "generated_answer": "oracle",
+            "judge": {"score": 1.0},
+        }
+        for candidate in candidates
+    ]
+
+    clean, clean_debug = assemble_beam_source_set_context(
+        candidates,
+        "What happened with a source that is absent?",
+        "contradiction_resolution",
+        answer_window=10,
+        return_limit=12,
+    )
+    poisoned_reranked, poisoned_debug = assemble_beam_source_set_context(
+        poisoned,
+        "What happened with a source that is absent?",
+        "contradiction_resolution",
+        answer_window=10,
+        return_limit=12,
+    )
+
+    assert [candidate["id"] for candidate in poisoned_reranked] == [
+        candidate["id"] for candidate in clean
+    ]
+    assert poisoned_debug["ordered_original_ranks"] == clean_debug["ordered_original_ranks"]
+    assert all(candidate["id"].startswith("c") for candidate in poisoned_reranked)
+
+
+def test_answer_window_challenger_inputs_exclude_gold_fields() -> None:
+    sources = "\n".join(
+        [
+            inspect.getsource(choose_beam_answer_window_challenger),
+            inspect.getsource(evaluate_beam_answer_window_metrics_for_candidates),
+        ]
+    )
+
+    for forbidden in [
+        "expected_sources",
+        "source_rank",
+        "source_ranks",
+        "rubric",
+        "generated_answer",
+        "judge",
+    ]:
+        assert forbidden not in sources
+
+
 def test_source_set_assembly_does_not_temporal_sort_protected_baseline() -> None:
     candidates = [_candidate(i, ["raw"]) for i in range(4)]
     candidates[0] = {
@@ -2214,6 +2403,32 @@ def test_replay_evaluation_can_use_source_set_assembly() -> None:
 
     assert replayed["after"]["source_hits"] == 1
     assert replayed["debug"]["fallback_reason"] is None
+
+
+def test_source_set_replay_acceptance_floor() -> None:
+    artifact = Path(
+        "/Users/pith/Documents/New project/test-outputs/"
+        "bench113_source_accounting_replay_478bce0_20260504_190907Z/"
+        "results/beam_results_20260504_132818_predict_only_candidates.json"
+    )
+    if not artifact.exists():
+        pytest.skip("local BENCH-113 replay artifact not present")
+
+    replayed = replay_file(artifact, answer_window=10, use_source_set_assembly=True)
+    acceptance = evaluate_replay_acceptance(
+        replayed,
+        min_after_hits=63,
+        min_after_complete=22,
+        require_no_complete_regression=True,
+        require_predict_only=True,
+        fail_on_fallback=True,
+    )
+
+    assert acceptance["passed"] is True, acceptance["failures"]
+    categories = replayed["source_set_category_delta"]["categories"]
+    assert "RETRIEVAL_ABSENT_ALL_CANDIDATES" in categories
+    assert "BASE_RECALL_PARTIAL_ALL_CANDIDATES" in categories
+    assert "ASSEMBLER_SELECTED_PARTIAL_SOURCE_SET" in categories
 
 
 def test_replay_category_delta_classifies_source_set_failures() -> None:
