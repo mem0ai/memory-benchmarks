@@ -81,7 +81,12 @@ def build_question_telemetry(
     )
     cutoff_label = str(diagnostics.get("answer_cutoff") or _first_cutoff_label(source))
     cutoff_result = _cutoff_result(source, cutoff_label)
-    benchmark_contract = build_benchmark_contract(source, cutoff_result=cutoff_result)
+    answer_attempted = _answer_attempted(source, cutoff_result)
+    benchmark_contract = build_benchmark_contract(
+        source,
+        cutoff_result=cutoff_result,
+        answer_attempted=answer_attempted,
+    )
     failure = classify_candidate_failure(
         source,
         cutoff_result=cutoff_result,
@@ -104,7 +109,12 @@ def build_question_telemetry(
         },
         "retrieval": _retrieval_trace(retrieval, diagnostics),
         "assembly": _assembly_trace(diagnostics, retrieval),
-        "answer": _answer_trace(cutoff_label, cutoff_result, result_ref),
+        "answer": _answer_trace(
+            cutoff_label,
+            cutoff_result,
+            result_ref,
+            answer_attempted=answer_attempted,
+        ),
         "judge": _judge_trace(cutoff_result),
         "benchmark_contract": benchmark_contract,
         "failure_analysis": {
@@ -180,6 +190,8 @@ def _classify_candidate_failure_core(
         return _failure("answer_synthesis_miss", 0.8, "source_diagnostics.post_score_root_cause", raw_root)
     if raw_root == "COMPLETE_IN_ANSWER_CONTEXT_PASS":
         return _failure("none_detected", 0.75, "source_diagnostics.post_score_root_cause", raw_root)
+    if raw_root == "COMPLETE_IN_ANSWER_CONTEXT" and not cutoff_result:
+        return _failure("complete_context_unscored", 0.66, "missing cutoff_results", raw_root)
     if raw_root == "COMPLETE_IN_ANSWER_CONTEXT" and cutoff_result:
         score = float(cutoff_result.get("score", 0.0) or 0.0)
         label = "none_detected" if score >= 0.5 else "answer_synthesis_miss"
@@ -191,8 +203,11 @@ def build_benchmark_contract(
     evaluation: dict[str, Any],
     *,
     cutoff_result: dict[str, Any] | None = None,
+    answer_attempted: bool | None = None,
 ) -> dict[str, Any]:
     cutoff_result = cutoff_result or {}
+    if answer_attempted is None:
+        answer_attempted = _answer_attempted(evaluation, cutoff_result)
     quarantine_reasons: list[str] = []
     review_reasons: list[str] = []
     context_reasons: list[str] = []
@@ -200,7 +215,20 @@ def build_benchmark_contract(
     evidence: list[dict[str, Any]] = []
 
     generated_answer = str(cutoff_result.get("generated_answer", "") or "")
-    if not generated_answer.strip() and not cutoff_result.get("error"):
+    if not answer_attempted:
+        _add_contract_reason(
+            context_reasons,
+            evidence,
+            "NO_ANSWER_ATTEMPTED_PREDICT_ONLY",
+            (
+                "No cutoff_results were present; this is a candidate-only artifact, "
+                "not blank answer output."
+            ),
+            {"context_only": True},
+            severity="context",
+            all_reasons=all_reasons,
+        )
+    elif not generated_answer.strip() and not cutoff_result.get("error"):
         _add_contract_reason(
             quarantine_reasons,
             evidence,
@@ -520,16 +548,27 @@ def _assembly_trace(diagnostics: dict[str, Any], retrieval: dict[str, Any]) -> d
     }
 
 
-def _answer_trace(cutoff_label: str, cutoff_result: dict[str, Any], result_ref: str | None) -> dict[str, Any]:
+def _answer_trace(
+    cutoff_label: str,
+    cutoff_result: dict[str, Any],
+    result_ref: str | None,
+    *,
+    answer_attempted: bool,
+) -> dict[str, Any]:
     answer = str(cutoff_result.get("generated_answer", "") or "")
     trace = cutoff_result.get("answer_trace") if isinstance(cutoff_result.get("answer_trace"), dict) else {}
     payload = {
         "cutoff_label": cutoff_label,
+        "answer_attempted": answer_attempted,
         "judgment": cutoff_result.get("judgment"),
         "score": cutoff_result.get("score"),
         "memories_evaluated": cutoff_result.get("memories_evaluated"),
         "generated_answer_chars": len(answer),
-        "generated_answer_ref": f"{result_ref}#/cutoff_results/{cutoff_label}/generated_answer" if result_ref else None,
+        "generated_answer_ref": (
+            f"{result_ref}#/cutoff_results/{cutoff_label}/generated_answer"
+            if answer_attempted and result_ref
+            else None
+        ),
     }
     if trace:
         payload["replay_trace"] = copy.deepcopy(trace)
@@ -749,6 +788,11 @@ def _cutoff_result(evaluation: dict[str, Any], label: str) -> dict[str, Any]:
     if isinstance(result, dict):
         return result
     return next((value for value in cutoff_results.values() if isinstance(value, dict)), {})
+
+
+def _answer_attempted(evaluation: dict[str, Any], cutoff_result: dict[str, Any]) -> bool:
+    cutoff_results = evaluation.get("cutoff_results")
+    return isinstance(cutoff_results, dict) and bool(cutoff_results) and bool(cutoff_result)
 
 
 def _compact_candidate(candidate: dict[str, Any], rank: int) -> dict[str, Any]:

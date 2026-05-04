@@ -192,6 +192,81 @@ def test_contract_quarantines_empty_answer_and_judge_reason() -> None:
     assert row["failure_analysis"]["prior_candidate_failure_label"] == "answer_synthesis_miss"
 
 
+def test_predict_only_row_is_context_not_empty_answer_quarantine() -> None:
+    evaluation = _evaluation(retrieval_root="SOURCE_SET_ABSENT_FROM_RETRIEVAL")
+    del evaluation["cutoff_results"]
+
+    row = build_question_telemetry(evaluation, telemetry_level="full", result_ref="result.json")
+
+    assert row["answer"]["answer_attempted"] is False
+    assert row["answer"]["generated_answer_ref"] is None
+    assert row["benchmark_contract"]["quarantine_required"] is False
+    assert row["benchmark_contract"]["review_required"] is True
+    assert "NO_ANSWER_ATTEMPTED_PREDICT_ONLY" in row["benchmark_contract"]["context_reasons"]
+    assert "EMPTY_GENERATED_ANSWER" not in row["benchmark_contract"]["quarantine_reasons"]
+    assert row["failure_analysis"]["candidate_failure_label"] == "retrieval_absent"
+
+
+@pytest.mark.parametrize(
+    ("retrieval_root", "expected_label"),
+    [
+        ("SOURCE_SET_ABSENT_FROM_RETRIEVAL", "retrieval_absent"),
+        ("RANKED_BELOW_ANSWER_CUTOFF", "ranking_miss"),
+        ("PARTIAL_SOURCE_SET_MISS", "assembly_window_miss"),
+        ("COMPLETE_IN_ANSWER_CONTEXT", "complete_context_unscored"),
+    ],
+)
+def test_predict_only_row_reproducers_preserve_source_accounting_labels(
+    retrieval_root: str,
+    expected_label: str,
+) -> None:
+    evaluation = _evaluation(retrieval_root=retrieval_root)
+    del evaluation["cutoff_results"]
+
+    row = build_question_telemetry(evaluation, telemetry_level="full")
+
+    assert row["failure_analysis"]["candidate_failure_label"] == expected_label
+    assert row["failure_analysis"]["raw_root_cause"] == retrieval_root
+    assert row["benchmark_contract"]["quarantine_reasons"] == []
+    assert row["benchmark_contract"]["context_reasons"] == ["NO_ANSWER_ATTEMPTED_PREDICT_ONLY"]
+
+
+def test_predict_only_identity_mismatch_reproducer_keeps_context_state() -> None:
+    evaluation = _evaluation(retrieval_root="PARTIAL_SOURCE_SET_MISS")
+    del evaluation["cutoff_results"]
+    evaluation["source_diagnostics"]["source_absence_diagnostics"] = {
+        "by_state": {
+            "present_with_source_identity_mismatch": 1,
+            "present_in_answer_window": 1,
+        }
+    }
+
+    row = build_question_telemetry(evaluation, telemetry_level="full")
+
+    assert row["failure_analysis"]["candidate_failure_label"] == "assembly_window_miss"
+    assert row["retrieval"]["source_absence_state"]["present_with_source_identity_mismatch"] == 1
+
+
+def test_empty_answer_still_quarantines_when_answer_was_attempted() -> None:
+    # ADVERSARIAL-FP: missing cutoff_results means no answer attempt; a scored
+    # cutoff with a blank answer must still be quarantined as blank output.
+    evaluation = _evaluation(
+        retrieval_root="COMPLETE_IN_ANSWER_CONTEXT",
+        post_root="COMPLETE_IN_ANSWER_CONTEXT_FAIL",
+        score=0.0,
+    )
+    cutoff = evaluation["cutoff_results"]["top_10"]
+    cutoff["generated_answer"] = ""
+    cutoff["nugget_scores"] = [{"nugget": "Expected fact", "score": 0.0, "reason": "wrong"}]
+
+    row = build_question_telemetry(evaluation, telemetry_level="full")
+
+    assert row["answer"]["answer_attempted"] is True
+    assert row["benchmark_contract"]["quarantine_required"] is True
+    assert "EMPTY_GENERATED_ANSWER" in row["benchmark_contract"]["quarantine_reasons"]
+    assert "NO_ANSWER_ATTEMPTED_PREDICT_ONLY" not in row["benchmark_contract"]["context_reasons"]
+
+
 def test_contract_quarantines_exact_literal_match_scored_zero() -> None:
     evaluation = _evaluation(question_type="information_extraction", score=0.0)
     evaluation["rubric"] = ["LLM response should state: $12.99 per month"]
