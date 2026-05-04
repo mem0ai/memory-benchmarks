@@ -416,6 +416,69 @@ class PithClient:
         }
 
     @staticmethod
+    def _beam_active_source_prefix(metadata: dict[str, Any] | None) -> str:
+        """Derive the active BEAM source conversation prefix from runner metadata."""
+        if (metadata or {}).get("benchmark") != "beam":
+            return ""
+        question_id = str((metadata or {}).get("question_id") or "").strip()
+        match = re.match(r"^(?P<chat_size>[^_]+)_(?P<conv_idx>\d+)_q\d+_", question_id)
+        if not match:
+            return ""
+        return f"{match.group('chat_size')}_{match.group('conv_idx')}"
+
+    @staticmethod
+    def _beam_candidate_source_prefix(candidate: dict[str, Any]) -> str:
+        source_key = str(
+            candidate.get("beam_source_key") or candidate.get("source_key") or ""
+        ).strip()
+        if not source_key or ":" not in source_key:
+            return ""
+        return source_key.split(":", 1)[0]
+
+    @staticmethod
+    def _beam_filter_candidates_by_active_source_prefix(
+        candidates: list[dict[str, Any]],
+        active_source_prefix: str,
+        phase: str,
+    ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        """Drop explicitly foreign BEAM candidates while retaining missing identity."""
+        filtered: list[dict[str, Any]] = []
+        dropped_examples: list[dict[str, str]] = []
+        dropped_foreign_count = 0
+        missing_identity_count = 0
+
+        for candidate in candidates:
+            source_key = str(
+                candidate.get("beam_source_key") or candidate.get("source_key") or ""
+            ).strip()
+            source_prefix = PithClient._beam_candidate_source_prefix(candidate)
+            if not source_prefix:
+                missing_identity_count += 1
+                filtered.append(candidate)
+                continue
+            if source_prefix != active_source_prefix:
+                dropped_foreign_count += 1
+                if len(dropped_examples) < 10:
+                    dropped_examples.append(
+                        {
+                            "id": str(candidate.get("id") or ""),
+                            "beam_source_key": source_key,
+                            "source_prefix": source_prefix,
+                        }
+                    )
+                continue
+            filtered.append(candidate)
+
+        return filtered, {
+            "phase": phase,
+            "input_count": len(candidates),
+            "kept_count": len(filtered),
+            "dropped_foreign_count": dropped_foreign_count,
+            "missing_identity_count": missing_identity_count,
+            "dropped_foreign_examples": dropped_examples,
+        }
+
+    @staticmethod
     def _beam_extract_query_anchors(query: str) -> dict[str, list[str]]:
         """Extract non-gold anchors from a BEAM question."""
         tokens = re.findall(r"[A-Za-z0-9_+#./-]+", query or "")
@@ -1216,6 +1279,23 @@ class PithClient:
             variants = self._beam_query_variants(query, metadata)
         include_verbatim = self._beam_include_verbatim(metadata)
         per_variant_top_k = max(12, min(top_k, 40))
+        candidate_scope_active_prefix = self._beam_active_source_prefix(metadata)
+        candidate_scope_filter_debug: dict[str, Any] | None = None
+        if (metadata or {}).get("benchmark") == "beam":
+            if candidate_scope_active_prefix:
+                candidate_scope_filter_debug = {
+                    "enabled": True,
+                    "active_source_prefix": candidate_scope_active_prefix,
+                    "phases": [],
+                    "total_dropped_foreign_count": 0,
+                    "total_missing_identity_count": 0,
+                }
+            else:
+                candidate_scope_filter_debug = {
+                    "enabled": False,
+                    "disabled_reason": "missing_or_unparseable_question_id",
+                    "phases": [],
+                }
 
         aggregated: dict[str, dict[str, Any]] = {}
         variant_debug: list[dict[str, Any]] = []
@@ -1345,6 +1425,26 @@ class PithClient:
             normalised_candidates.sort(key=lambda x: x.get("score", 0), reverse=True)
             return normalised_candidates
 
+        def apply_candidate_scope_filter(
+            candidates: list[dict[str, Any]],
+            phase: str,
+        ) -> list[dict[str, Any]]:
+            if not candidate_scope_active_prefix or candidate_scope_filter_debug is None:
+                return candidates
+            filtered, phase_debug = self._beam_filter_candidates_by_active_source_prefix(
+                candidates,
+                candidate_scope_active_prefix,
+                phase,
+            )
+            candidate_scope_filter_debug["phases"].append(phase_debug)
+            candidate_scope_filter_debug["total_dropped_foreign_count"] += phase_debug[
+                "dropped_foreign_count"
+            ]
+            candidate_scope_filter_debug["total_missing_identity_count"] += phase_debug[
+                "missing_identity_count"
+            ]
+            return filtered
+
         for label, variant_query in variants:
             payload = {
                 "message": variant_query,
@@ -1369,6 +1469,7 @@ class PithClient:
                 add_concept_to_aggregate(c, label, rank, "initial")
 
         normalised = build_normalised_candidates()
+        normalised = apply_candidate_scope_filter(normalised, "initial")
         source_set_rerank_debug: dict[str, Any] | None = None
         source_context_pack_debug: dict[str, Any] | None = None
         source_set_assembly_debug: dict[str, Any] | None = None
@@ -1437,6 +1538,7 @@ class PithClient:
                             candidate_recall_repair_debug["new_candidate_count"] += 1
                 if candidate_recall_repair_debug["repair_candidate_count"]:
                     normalised = build_normalised_candidates()
+                    normalised = apply_candidate_scope_filter(normalised, "repair")
                     normalised, source_set_assembly_debug = assemble_beam_source_set_context(
                         normalised,
                         query,
@@ -1513,6 +1615,8 @@ class PithClient:
             query_debug["source_context_pack"] = source_context_pack_debug
         if source_set_rerank_debug is not None:
             query_debug["source_set_rerank"] = source_set_rerank_debug
+        if candidate_scope_filter_debug is not None:
+            query_debug["candidate_scope_filter"] = candidate_scope_filter_debug
         return {
             "results": normalised[: max(top_k, 24)],
             "query_debug": query_debug,

@@ -887,6 +887,145 @@ def test_pith_search_duplicate_aggregation_preserves_source_identity() -> None:
     assert result["results"][0]["beam_source_turn_id"] == "turn-4"
 
 
+def test_pith_search_filters_foreign_beam_source_keys_for_active_question() -> None:
+    client = PithClient()
+
+    async def fake_search(_payload, _user_id):
+        return {
+            "activated_concepts": [
+                {
+                    "concept_id": "same",
+                    "summary": "same source fact",
+                    "relevance_score": 0.9,
+                    "confidence": 0.85,
+                    "metadata": {"beam_source_key": "100K_13:turn-2"},
+                },
+                {
+                    "concept_id": "foreign",
+                    "summary": "foreign source fact",
+                    "relevance_score": 0.99,
+                    "confidence": 0.85,
+                    "metadata": {"beam_source_key": "100K_10:turn-1"},
+                },
+                {
+                    "concept_id": "missing",
+                    "summary": "missing source identity fact",
+                    "relevance_score": 0.8,
+                    "confidence": 0.85,
+                },
+            ]
+        }
+
+    client._conversation_search = fake_search  # type: ignore[method-assign]
+    result = asyncio.run(
+        client.search(
+            "What happened with Alpha?",
+            "beam-user",
+            top_k=5,
+            metadata={
+                "benchmark": "beam",
+                "question_id": "100K_13_q3_contradiction_resolution",
+                "question_type": "contradiction_resolution",
+            },
+        )
+    )
+
+    result_ids = {candidate["id"] for candidate in result["results"]}
+    assert result_ids == {"same", "missing"}
+    scope_debug = result["query_debug"]["candidate_scope_filter"]
+    assert scope_debug["enabled"] is True
+    assert scope_debug["active_source_prefix"] == "100K_13"
+    assert scope_debug["total_dropped_foreign_count"] == 1
+    assert scope_debug["total_missing_identity_count"] == 1
+    assert scope_debug["phases"][0]["dropped_foreign_examples"] == [
+        {
+            "id": "foreign",
+            "beam_source_key": "100K_10:turn-1",
+            "source_prefix": "100K_10",
+        }
+    ]
+
+
+def test_pith_search_candidate_scope_filter_disables_without_parseable_question_id() -> None:
+    client = PithClient()
+
+    async def fake_search(_payload, _user_id):
+        return {
+            "activated_concepts": [
+                {
+                    "concept_id": "foreign",
+                    "summary": "foreign source fact",
+                    "relevance_score": 0.99,
+                    "confidence": 0.85,
+                    "metadata": {"beam_source_key": "100K_10:turn-1"},
+                }
+            ]
+        }
+
+    client._conversation_search = fake_search  # type: ignore[method-assign]
+    result = asyncio.run(
+        client.search(
+            "What happened with Alpha?",
+            "beam-user",
+            top_k=5,
+            metadata={
+                "benchmark": "beam",
+                "question_id": "q3_100K_13_contradiction_resolution",
+                "question_type": "contradiction_resolution",
+            },
+        )
+    )
+
+    assert [candidate["id"] for candidate in result["results"]] == ["foreign"]
+    assert result["query_debug"]["candidate_scope_filter"] == {
+        "enabled": False,
+        "disabled_reason": "missing_or_unparseable_question_id",
+        "phases": [],
+    }
+
+
+def test_beam_candidate_scope_filter_drops_foreign_repair_candidates() -> None:
+    candidates = [
+        {"id": "same", "beam_source_key": "100K_13:turn-2"},
+        {"id": "foreign", "beam_source_key": "100K_130:turn-1"},
+        {"id": "alternate-key", "source_key": "100K_13:turn-3"},
+        {"id": "missing"},
+    ]
+
+    filtered, debug = PithClient._beam_filter_candidates_by_active_source_prefix(
+        candidates,
+        "100K_13",
+        "repair",
+    )
+
+    assert [candidate["id"] for candidate in filtered] == ["same", "alternate-key", "missing"]
+    assert debug["phase"] == "repair"
+    assert debug["input_count"] == 4
+    assert debug["kept_count"] == 3
+    assert debug["dropped_foreign_count"] == 1
+    assert debug["missing_identity_count"] == 1
+    assert debug["dropped_foreign_examples"][0]["source_prefix"] == "100K_130"
+
+
+def test_beam_candidate_scope_filter_ignores_gold_evaluation_inputs() -> None:
+    signature = inspect.signature(PithClient._beam_filter_candidates_by_active_source_prefix)
+    assert list(signature.parameters) == [
+        "candidates",
+        "active_source_prefix",
+        "phase",
+    ]
+    source = inspect.getsource(PithClient._beam_filter_candidates_by_active_source_prefix)
+    for forbidden in (
+        "source_chat_ids",
+        "expected_sources",
+        "source_rank",
+        "rubric",
+        "generated_answer",
+        "judge",
+    ):
+        assert forbidden not in source
+
+
 def test_pith_search_wires_source_set_assembly_debug() -> None:
     client = PithClient()
 
