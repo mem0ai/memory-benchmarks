@@ -491,6 +491,8 @@ def format_search_results(search_results: list[dict]) -> tuple[list[dict], dict 
         ):
             if r.get(key) is not None and r.get(key) != "":
                 entry[key] = r[key]
+        if isinstance(r.get("beam_source_aliases"), list) and r["beam_source_aliases"]:
+            entry["beam_source_aliases"] = r["beam_source_aliases"]
         if isinstance(r.get("metadata"), dict):
             entry["metadata"] = r["metadata"]
         formatted.append(entry)

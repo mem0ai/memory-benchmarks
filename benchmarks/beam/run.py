@@ -595,8 +595,9 @@ def _classify_post_score_root_cause(retrieval_root_cause: str, score: float) -> 
     return "COMPLETE_IN_ANSWER_CONTEXT_FAIL"
 
 
-def _candidate_source_identity(result: dict[str, Any]) -> dict[str, str]:
-    identity: dict[str, str] = {}
+def _candidate_source_identity(result: dict[str, Any]) -> dict[str, Any]:
+    identity: dict[str, Any] = {}
+    identity_aliases: list[dict[str, Any]] = []
     containers = [result]
     metadata = result.get("metadata")
     if isinstance(metadata, dict):
@@ -617,23 +618,70 @@ def _candidate_source_identity(result: dict[str, Any]) -> dict[str, str]:
             value = container.get(key)
             if value is not None and value != "":
                 identity[key] = str(value)
+        aliases = container.get("beam_source_aliases")
+        if isinstance(aliases, list):
+            for alias in aliases:
+                if isinstance(alias, dict):
+                    identity_aliases.append(alias)
+    if identity_aliases:
+        identity["beam_source_aliases"] = _beam_dedupe_source_aliases(identity_aliases)
     return identity
 
 
+def _beam_dedupe_source_aliases(aliases: list[dict[str, Any]]) -> list[dict[str, str]]:
+    deduped: list[dict[str, str]] = []
+    seen: set[tuple[str, str, str]] = set()
+    for alias in aliases:
+        source_key = str(alias.get("beam_source_key") or alias.get("source_key") or "")
+        source_id = str(
+            alias.get("beam_source_turn_id") or alias.get("source_turn_id") or ""
+        )
+        source_role = str(alias.get("beam_source_role") or alias.get("source_role") or "")
+        if not source_key and not source_id:
+            continue
+        marker = (source_key, source_id, source_role)
+        if marker in seen:
+            continue
+        seen.add(marker)
+        payload: dict[str, str] = {}
+        if source_key:
+            payload["beam_source_key"] = source_key
+        if source_id:
+            payload["beam_source_turn_id"] = source_id
+        if source_role:
+            payload["beam_source_role"] = source_role
+        deduped.append(payload)
+    return deduped
+
+
+def _beam_identity_matches_expected(
+    identity: dict[str, Any],
+    expected_key: str,
+    expected_id: str,
+) -> bool:
+    candidate_key = identity.get("beam_source_key") or identity.get("source_key")
+    candidate_id = identity.get("beam_source_turn_id") or identity.get("source_turn_id")
+    return bool(
+        (expected_key and candidate_key == expected_key)
+        or (expected_id and candidate_id == expected_id)
+    )
+
+
 def _source_identity_matches(
-    candidate_identity: dict[str, str],
+    candidate_identity: dict[str, Any],
     expected: dict[str, Any],
 ) -> bool:
     expected_key = str(expected.get("source_key", "") or "")
     expected_id = str(expected.get("source_id", "") or "")
-    candidate_key = candidate_identity.get("beam_source_key") or candidate_identity.get("source_key")
-    candidate_id = (
-        candidate_identity.get("beam_source_turn_id")
-        or candidate_identity.get("source_turn_id")
-    )
-    return bool(
-        (expected_key and candidate_key == expected_key)
-        or (expected_id and candidate_id == expected_id)
+    if _beam_identity_matches_expected(candidate_identity, expected_key, expected_id):
+        return True
+    aliases = candidate_identity.get("beam_source_aliases")
+    if not isinstance(aliases, list):
+        return False
+    return any(
+        _beam_identity_matches_expected(alias, expected_key, expected_id)
+        for alias in aliases
+        if isinstance(alias, dict)
     )
 
 
@@ -659,11 +707,17 @@ def compute_source_absence_diagnostics(
                 break
 
         snippet_rank: int | None = None
+        snippet_identity: dict[str, Any] = {}
         snippet = expected.get("snippet", "")
         if snippet:
             for idx, memory in enumerate(normalised_memories, start=1):
                 if snippet in memory:
                     snippet_rank = idx
+                    snippet_identity = (
+                        candidate_identities[idx - 1]
+                        if idx - 1 < len(candidate_identities)
+                        else {}
+                    )
                     break
 
         if identity_rank is not None and identity_rank <= answer_cutoff:
@@ -673,7 +727,10 @@ def compute_source_absence_diagnostics(
             state = "ranked_below_answer_cutoff"
             rank = identity_rank
         elif snippet_rank is not None:
-            state = "present_without_source_identity"
+            if snippet_identity:
+                state = "present_with_source_identity_mismatch"
+            else:
+                state = "present_without_source_identity"
             rank = snippet_rank
         elif not identity_available:
             state = "source_identity_unavailable"
@@ -692,6 +749,7 @@ def compute_source_absence_diagnostics(
                 "rank": rank,
                 "identity_rank": identity_rank,
                 "snippet_rank": snippet_rank,
+                "snippet_identity": snippet_identity if snippet_rank is not None else {},
             }
         )
 

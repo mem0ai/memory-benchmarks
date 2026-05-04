@@ -158,6 +158,22 @@ class PithClient:
         return None
 
     @staticmethod
+    def _beam_observed_marker(
+        source_key: str | None,
+        turn_id: str | None = None,
+        role: str | None = None,
+    ) -> str:
+        """Build a parseable benchmark-private source identity marker."""
+        if not source_key:
+            return ""
+        parts = [f"[observed:{source_key}"]
+        if turn_id:
+            parts.append(f"turn={turn_id}")
+        if role:
+            parts.append(f"role={role}")
+        return f"{' '.join(parts)}]"
+
+    @staticmethod
     def _source_extracted_concepts(
         messages: list[dict[str, Any]],
         observation_date: str | None = None,
@@ -172,12 +188,20 @@ class PithClient:
             source_key = msg.get("beam_source_key")
             source_turn_id = msg.get("beam_source_turn_id")
             source_role = msg.get("beam_source_role") or msg.get("role", "user")
+            evidence_text = content[:200]
+            source_marker = PithClient._beam_observed_marker(
+                str(source_key) if source_key else None,
+                str(source_turn_id) if source_turn_id else None,
+                str(source_role) if source_role else None,
+            )
+            if source_marker:
+                evidence_text = f"{source_marker} {evidence_text}"
             concept: dict[str, Any] = {
                 "summary": content[:500],
                 "confidence": 0.85,
                 "knowledge_area": "conversation",
                 "concept_type": "observation",
-                "evidence": [content[:200]],
+                "evidence": [evidence_text],
                 "signals": ["beam_source_message"],
                 "metadata": {
                     "beam_source_message": True,
@@ -202,6 +226,89 @@ class PithClient:
                 concept["metadata"]["benchmark_timestamp"] = timestamp
             concepts.append(concept)
         return concepts
+
+    @staticmethod
+    def _beam_marker_identities_from_text(text: str | None) -> list[dict[str, str]]:
+        """Extract all observed-marker identities from a text surface."""
+        if not isinstance(text, str) or "[observed:" not in text:
+            return []
+        identities: list[dict[str, str]] = []
+        for match in re.finditer(
+            r"\[observed:(?P<source_key>[^\]\s]+)"
+            r"(?:\s+turn=(?P<turn_id>[^\]\s]+))?"
+            r"(?:\s+role=(?P<role>[^\]\s]+))?\]",
+            text,
+        ):
+            identity = {"beam_source_key": match.group("source_key")}
+            if match.group("turn_id"):
+                identity["beam_source_turn_id"] = match.group("turn_id")
+            if match.group("role"):
+                identity["beam_source_role"] = match.group("role")
+            identities.append(identity)
+        return identities
+
+    @staticmethod
+    def _beam_marker_identity_surfaces(c: dict[str, Any]) -> list[str]:
+        """Collect text surfaces where BEAM observed markers may survive."""
+        surfaces: list[str] = []
+
+        def add_text(value: Any) -> None:
+            if isinstance(value, str):
+                surfaces.append(value)
+            elif isinstance(value, dict):
+                for key in ("summary", "memory", "content", "text", "evidence"):
+                    add_text(value.get(key))
+            elif isinstance(value, list):
+                for item in value:
+                    add_text(item)
+
+        containers: list[dict[str, Any]] = [c]
+        for key in ("metadata", "data"):
+            value = c.get(key)
+            if isinstance(value, dict):
+                containers.append(value)
+                nested_metadata = value.get("metadata")
+                if isinstance(nested_metadata, dict):
+                    containers.append(nested_metadata)
+
+        for container in containers:
+            for key in (
+                "summary",
+                "memory",
+                "content",
+                "evidence",
+                "key_evidence",
+                "verbatim_fragments",
+            ):
+                add_text(container.get(key))
+        return surfaces
+
+    @staticmethod
+    def _beam_dedupe_source_aliases(aliases: list[dict[str, Any]]) -> list[dict[str, str]]:
+        """Return stable, JSON-safe BEAM source aliases."""
+        deduped: list[dict[str, str]] = []
+        seen: set[tuple[str, str, str]] = set()
+        for alias in aliases:
+            if not isinstance(alias, dict):
+                continue
+            source_key = str(alias.get("beam_source_key") or alias.get("source_key") or "").strip()
+            if not source_key:
+                continue
+            turn_id = str(
+                alias.get("beam_source_turn_id") or alias.get("source_turn_id") or ""
+            ).strip()
+            role = str(alias.get("beam_source_role") or alias.get("source_role") or "").strip()
+            marker = (source_key, turn_id, role)
+            if marker in seen:
+                continue
+            seen.add(marker)
+            payload = {"beam_source_key": source_key}
+            if turn_id:
+                payload["beam_source_turn_id"] = turn_id
+            if role:
+                payload["beam_source_role"] = role
+            deduped.append(payload)
+        return deduped
 
     @staticmethod
     def _beam_source_identity_from_concept(c: dict[str, Any]) -> dict[str, Any]:
@@ -232,25 +339,28 @@ class PithClient:
                     identity[key] = value
         if "beam_source_role" not in identity and "beam_role" in identity:
             identity["beam_source_role"] = identity["beam_role"]
-        if not identity:
-            data_summary = data.get("summary") if isinstance(data, dict) else None
-            for text in (c.get("summary"), data_summary):
-                if not isinstance(text, str):
-                    continue
-                match = re.search(
-                    r"\[observed:(?P<source_key>[^\]\s]+)"
-                    r"(?:\s+turn=(?P<turn_id>[^\]\s]+))?"
-                    r"(?:\s+role=(?P<role>[^\]\s]+))?\]",
-                    text,
-                )
-                if not match:
-                    continue
-                identity["beam_source_key"] = match.group("source_key")
-                if match.group("turn_id"):
-                    identity["beam_source_turn_id"] = match.group("turn_id")
-                if match.group("role"):
-                    identity["beam_source_role"] = match.group("role")
-                break
+
+        marker_identities: list[dict[str, str]] = []
+        for text in PithClient._beam_marker_identity_surfaces(c):
+            marker_identities.extend(PithClient._beam_marker_identities_from_text(text))
+        marker_identities = PithClient._beam_dedupe_source_aliases(marker_identities)
+
+        if not identity and marker_identities:
+            identity.update(marker_identities[0])
+
+        primary_key = str(identity.get("beam_source_key") or "").strip()
+        primary_turn = str(identity.get("beam_source_turn_id") or "").strip()
+        aliases = [
+            alias
+            for alias in marker_identities
+            if (
+                str(alias.get("beam_source_key") or "").strip(),
+                str(alias.get("beam_source_turn_id") or "").strip(),
+            )
+            != (primary_key, primary_turn)
+        ]
+        if aliases:
+            identity["beam_source_aliases"] = aliases
         return identity
 
     @staticmethod
@@ -1358,7 +1468,16 @@ class PithClient:
                 if not entry.get("created_at") and source_created_at:
                     entry["created_at"] = source_created_at
                 for key, value in source_identity.items():
-                    if not entry.get(key):
+                    if key == "beam_source_aliases":
+                        existing_aliases = (
+                            entry.get("beam_source_aliases")
+                            if isinstance(entry.get("beam_source_aliases"), list)
+                            else []
+                        )
+                        entry["beam_source_aliases"] = self._beam_dedupe_source_aliases(
+                            [*existing_aliases, *value]
+                        )
+                    elif not entry.get(key):
                         entry[key] = value
             if phase == "repair":
                 entry["_repair_ranks"].append(rank)
@@ -1409,6 +1528,10 @@ class PithClient:
                 ):
                     if entry.get(key) is not None and entry.get(key) != "":
                         candidate[key] = entry[key]
+                if isinstance(entry.get("beam_source_aliases"), list) and entry[
+                    "beam_source_aliases"
+                ]:
+                    candidate["beam_source_aliases"] = entry["beam_source_aliases"]
                 if entry.get("_repair_ranks"):
                     guard = self._beam_repair_candidate_guard(candidate, query)
                     candidate["score_debug"]["candidate_recall_repair"] = {

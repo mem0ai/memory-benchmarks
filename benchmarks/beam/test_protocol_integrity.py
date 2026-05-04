@@ -839,6 +839,91 @@ def test_pith_search_recovers_source_identity_from_observed_marker() -> None:
     assert result["results"][0]["beam_source_role"] == "assistant"
 
 
+def test_source_extracted_concepts_emit_observed_marker_in_evidence() -> None:
+    concepts = PithClient._source_extracted_concepts(
+        [
+            {
+                "role": "user",
+                "content": "This source message has enough words to become a benchmark source concept.",
+                "beam_source_key": "100K_2:120",
+                "beam_source_turn_id": "120",
+                "beam_source_role": "user",
+            }
+        ]
+    )
+
+    concept = concepts[0]
+    assert concept["summary"].startswith("This source message")
+    assert concept["evidence"][0].startswith("[observed:100K_2:120 turn=120 role=user]")
+
+
+def test_pith_search_recovers_source_identity_from_evidence_marker() -> None:
+    client = PithClient()
+
+    async def fake_search(_payload, _user_id):
+        return {
+            "activated_concepts": [
+                {
+                    "concept_id": "c1",
+                    "summary": "source fact without metadata",
+                    "evidence": [
+                        "[observed:100K_2:120 turn=120 role=user] source fact"
+                    ],
+                    "relevance_score": 0.9,
+                    "confidence": 0.85,
+                }
+            ]
+        }
+
+    client._conversation_search = fake_search  # type: ignore[method-assign]
+    result = asyncio.run(client.search("source?", "beam-user", top_k=5))
+
+    assert result["results"][0]["beam_source_key"] == "100K_2:120"
+    assert result["results"][0]["beam_source_turn_id"] == "120"
+    assert result["results"][0]["beam_source_role"] == "user"
+
+
+def test_pith_search_preserves_source_alias_from_verbatim_fragment_marker() -> None:
+    client = PithClient()
+
+    async def fake_search(_payload, _user_id):
+        return {
+            "activated_concepts": [
+                {
+                    "concept_id": "c1",
+                    "summary": "assistant answer wrapped around source fact",
+                    "metadata": {
+                        "beam_source_key": "100K_2:121",
+                        "beam_source_turn_id": "121",
+                    },
+                    "verbatim_fragments": [
+                        {
+                            "content": (
+                                "[observed:100K_2:120 turn=120 role=user] "
+                                "source fact quoted in assistant answer"
+                            )
+                        }
+                    ],
+                    "relevance_score": 0.9,
+                    "confidence": 0.85,
+                }
+            ]
+        }
+
+    client._conversation_search = fake_search  # type: ignore[method-assign]
+    result = asyncio.run(client.search("source?", "beam-user", top_k=5))
+
+    candidate = result["results"][0]
+    assert candidate["beam_source_key"] == "100K_2:121"
+    assert candidate["beam_source_aliases"] == [
+        {
+            "beam_source_key": "100K_2:120",
+            "beam_source_turn_id": "120",
+            "beam_source_role": "user",
+        }
+    ]
+
+
 def test_pith_search_duplicate_aggregation_preserves_source_identity() -> None:
     client = PithClient()
 
@@ -2225,6 +2310,55 @@ def test_source_absence_diagnostics_uses_identity_without_gold_ranking() -> None
     }
 
 
+def test_source_absence_diagnostics_matches_source_aliases() -> None:
+    diagnostics = compute_source_absence_diagnostics(
+        [
+            {
+                "memory": "assistant answer with quoted source fact",
+                "beam_source_key": "100K_2:121",
+                "beam_source_turn_id": "121",
+                "beam_source_aliases": [
+                    {"beam_source_key": "100K_2:120", "beam_source_turn_id": "120"}
+                ],
+            }
+        ],
+        [
+            {
+                "source_key": "100K_2:120",
+                "source_id": "120",
+                "snippet": "quoted source fact",
+            }
+        ],
+        answer_cutoff=1,
+    )
+
+    assert diagnostics["by_state"] == {"present_in_answer_window": 1}
+    assert diagnostics["per_source"][0]["identity_rank"] == 1
+
+
+def test_source_absence_diagnostics_separates_identity_mismatch_from_absence() -> None:
+    diagnostics = compute_source_absence_diagnostics(
+        [
+            {
+                "memory": "assistant answer with quoted source fact",
+                "beam_source_key": "100K_2:121",
+                "beam_source_turn_id": "121",
+            }
+        ],
+        [
+            {
+                "source_key": "100K_2:120",
+                "source_id": "120",
+                "snippet": "quoted source fact",
+            }
+        ],
+        answer_cutoff=1,
+    )
+
+    assert diagnostics["by_state"] == {"present_with_source_identity_mismatch": 1}
+    assert diagnostics["per_source"][0]["snippet_identity"]["beam_source_key"] == "100K_2:121"
+
+
 def test_format_search_results_preserves_source_identity_for_diagnostics() -> None:
     formatted, _debug = format_search_results(
         [
@@ -2244,6 +2378,26 @@ def test_format_search_results_preserves_source_identity_for_diagnostics() -> No
     assert formatted[0]["beam_source_turn_id"] == "turn-1"
     assert formatted[0]["beam_source_role"] == "assistant"
     assert formatted[0]["metadata"]["beam_source_key"] == "100K_0:turn-1"
+
+
+def test_format_search_results_preserves_source_aliases_for_diagnostics() -> None:
+    formatted, _debug = format_search_results(
+        [
+            {
+                "memory": "assistant answer with quoted source",
+                "score": 0.9,
+                "id": "conv-source",
+                "beam_source_key": "100K_2:121",
+                "beam_source_aliases": [
+                    {"beam_source_key": "100K_2:120", "beam_source_turn_id": "120"}
+                ],
+            }
+        ]
+    )
+
+    assert formatted[0]["beam_source_aliases"] == [
+        {"beam_source_key": "100K_2:120", "beam_source_turn_id": "120"}
+    ]
 
 
 def test_format_search_results_preserves_explicit_backend_order() -> None:
