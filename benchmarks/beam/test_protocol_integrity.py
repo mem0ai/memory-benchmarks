@@ -49,6 +49,7 @@ from benchmarks.beam.source_set_assembly import (
     extract_query_anchors,
 )
 from benchmarks.common.mem0_client import format_search_results
+from benchmarks.common import pith_client as pith_client_module
 from benchmarks.common.pith_client import PithClient
 
 
@@ -1307,6 +1308,66 @@ def test_candidate_recall_repair_does_not_trigger_when_baseline_is_complete() ->
     )
 
 
+def test_candidate_recall_repair_triggers_on_guarded_source_debt() -> None:
+    debug = {
+        "fallback_reason": None,
+        "unresolved_slots": [],
+        "category_hints": ["SOURCE_SET_CHALLENGER_PROMOTED"],
+        "bundle_summary": {"by_type": {"contradiction_pair": 1}},
+        "answer_window_challenger": {
+            "decision": "source_set_preserved",
+            "reason": "required_slot_regression",
+            "source_set_metrics": {
+                "source_identity_count": 1,
+                "source_marker_count": 2,
+                "anchor_hit_count": 4,
+            },
+            "packer_metrics": {
+                "source_identity_count": 2,
+                "source_marker_count": 2,
+                "anchor_hit_count": 4,
+            },
+        },
+    }
+
+    reasons = PithClient._beam_candidate_recall_repair_trigger_reasons(
+        debug,
+        "contradiction_resolution",
+    )
+
+    assert reasons == ["answer_window_required_slot_guarded_source_debt"]
+
+
+def test_candidate_recall_repair_does_not_trigger_guarded_debt_without_source_pressure() -> None:
+    debug = {
+        "fallback_reason": None,
+        "unresolved_slots": [],
+        "category_hints": ["SOURCE_SET_CHALLENGER_PROMOTED"],
+        "bundle_summary": {"by_type": {"contradiction_pair": 1}},
+        "answer_window_challenger": {
+            "decision": "source_set_preserved",
+            "reason": "required_slot_regression",
+            "source_set_metrics": {
+                "source_identity_count": 2,
+                "source_marker_count": 3,
+                "anchor_hit_count": 7,
+            },
+            "packer_metrics": {
+                "source_identity_count": 2,
+                "source_marker_count": 4,
+                "anchor_hit_count": 7,
+            },
+        },
+    }
+
+    reasons = PithClient._beam_candidate_recall_repair_trigger_reasons(
+        debug,
+        "contradiction_resolution",
+    )
+
+    assert reasons == []
+
+
 def test_candidate_recall_repair_ignores_gold_fields_by_construction() -> None:
     sources = "\n".join(
         [
@@ -1412,6 +1473,162 @@ def test_pith_search_runs_one_bounded_candidate_recall_repair_pass() -> None:
         candidate["score_debug"]["candidate_recall_repair"]["guarded"]
         for candidate in repair_candidates
     )
+
+
+def test_pith_search_runs_repair_after_answer_window_guarded_source_debt(monkeypatch) -> None:
+    client = PithClient()
+    calls: list[dict] = []
+
+    async def fake_search(payload, _user_id):
+        calls.append(payload)
+        query = payload["message"].lower()
+        if "completed approved passed" in query:
+            return {
+                "activated_concepts": [
+                    {
+                        "concept_id": "repair-positive",
+                        "summary": "I completed the Alpha rollout on 2024-01-02.",
+                        "relevance_score": 0.9,
+                        "confidence": 0.84,
+                        "original_date": "2024-01-02T00:00:00+00:00",
+                        "metadata": {
+                            "beam_source_key": "100K_0:repair-positive",
+                            "beam_source_turn_id": "repair-positive",
+                        },
+                    }
+                ]
+            }
+        if "failed blocked rejected" in query:
+            return {"activated_concepts": []}
+        if "later update" in query:
+            return {"activated_concepts": []}
+        if payload["message"] == "What happened with Alpha rollout?":
+            return {
+                "activated_concepts": [
+                    {
+                        "concept_id": "initial-positive",
+                        "summary": "I completed the Alpha rollout on 2024-01-01.",
+                        "relevance_score": 0.9,
+                        "confidence": 0.85,
+                        "original_date": "2024-01-01T00:00:00+00:00",
+                        "metadata": {
+                            "beam_source_key": "100K_0:shared",
+                            "beam_source_turn_id": "shared-positive",
+                        },
+                    },
+                    {
+                        "concept_id": "initial-negative",
+                        "summary": "I failed the Alpha rollout verification on 2024-01-03.",
+                        "relevance_score": 0.89,
+                        "confidence": 0.85,
+                        "original_date": "2024-01-03T00:00:00+00:00",
+                        "metadata": {
+                            "beam_source_key": "100K_0:shared",
+                            "beam_source_turn_id": "shared-negative",
+                        },
+                    },
+                    {
+                        "concept_id": "late-negative",
+                        "summary": "I failed the Alpha rollout verification again on 2024-01-04.",
+                        "relevance_score": 0.7,
+                        "confidence": 0.7,
+                        "original_date": "2024-01-04T00:00:00+00:00",
+                        "metadata": {
+                            "beam_source_key": "100K_0:late-negative",
+                            "beam_source_turn_id": "late-negative",
+                        },
+                    },
+                ]
+            }
+        return {"activated_concepts": []}
+
+    def fake_pack(candidates, _query, _question_type, answer_window, return_limit):
+        ordered = [1, 2, 3]
+        if len(candidates) >= 3:
+            ordered = [2, 3, 1]
+        ordered.extend(index for index in range(4, len(candidates) + 1))
+        ordered_candidates = [candidates[index - 1] for index in ordered[:return_limit]]
+        return ordered_candidates, {
+            "ordered_original_ranks": ordered[:return_limit],
+            "selected_reasons": [
+                {"from_rank": index, "to_rank": offset + 1, "reason": "forced_guarded_debt"}
+                for offset, index in enumerate(ordered[:answer_window])
+            ],
+        }
+
+    def fake_evaluate(_candidates, _query, _question_type, ordered_original_ranks, _answer_window, facets=None):
+        if ordered_original_ranks[:2] == [2, 3]:
+            return {
+                "covered_required_slots": 1,
+                "covered_slots": ["counterclaim"],
+                "source_identity_count": 3,
+                "source_group_count": 1,
+                "required_relation_bundle_count": 0,
+                "displaced_high_confidence_count": 0,
+                "source_marker_count": 3,
+                "anchor_hit_count": 8,
+            }
+        return {
+            "covered_required_slots": 2,
+            "covered_slots": ["counterclaim", "target_claim"],
+            "source_identity_count": 1,
+            "source_group_count": 1,
+            "required_relation_bundle_count": 1,
+            "displaced_high_confidence_count": 0,
+            "source_marker_count": 1,
+            "anchor_hit_count": 4,
+        }
+
+    client._conversation_search = fake_search  # type: ignore[method-assign]
+    monkeypatch.setattr(client, "_beam_pack_answer_window", fake_pack)
+    monkeypatch.setattr(
+        pith_client_module,
+        "evaluate_beam_answer_window_metrics_for_candidates",
+        fake_evaluate,
+    )
+    result = asyncio.run(
+        client.search(
+            "What happened with Alpha rollout?",
+            "beam-user",
+            top_k=10,
+            metadata={
+                "benchmark": "beam",
+                "question_type": "contradiction_resolution",
+                "source_set_assembly": True,
+                "answer_window": 2,
+            },
+        )
+    )
+
+    repair_debug = result["query_debug"]["candidate_recall_repair"]
+    assert repair_debug["triggered"] is True
+    assert repair_debug["trigger_reasons"] == [
+        "answer_window_required_slot_guarded_source_debt"
+    ]
+    assert repair_debug["repair_query_count"] == 3
+    assert repair_debug["repair_candidate_count"] == 1
+    repair_call_count = sum(
+        1
+        for call in calls
+        if any(
+            marker in call["message"].lower()
+            for marker in [
+                "completed approved passed",
+                "failed blocked rejected",
+                "later update or resolution",
+            ]
+        )
+    )
+    assert repair_call_count == 3
+    first_pass = result["query_debug"]["source_set_assembly"][
+        "candidate_recall_repair_first_pass"
+    ]
+    assert first_pass["trigger_reasons"] == [
+        "answer_window_required_slot_guarded_source_debt"
+    ]
+    assert result["query_debug"]["source_set_assembly"]["answer_window_challenger"][
+        "used_gold"
+    ] is False
 
 
 def test_pith_search_preserves_pass_complete_without_repair() -> None:

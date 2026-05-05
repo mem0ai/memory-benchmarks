@@ -828,14 +828,38 @@ class PithClient:
             if isinstance(bundle, dict)
         ]
         has_source_group_coherence = bool(top_coherence and max(top_coherence) > 0.0)
+        answer_window_challenger = assembly_debug.get("answer_window_challenger") or {}
+        source_set_metrics = answer_window_challenger.get("source_set_metrics") or {}
+        packer_metrics = answer_window_challenger.get("packer_metrics") or {}
+
+        def metric_int(metrics: dict[str, Any], key: str) -> int:
+            return int(metrics.get(key, 0) or 0)
+
+        source_evidence_pressure = (
+            metric_int(packer_metrics, "source_identity_count")
+            > metric_int(source_set_metrics, "source_identity_count")
+            or (
+                metric_int(packer_metrics, "source_marker_count")
+                > metric_int(source_set_metrics, "source_marker_count")
+                and metric_int(packer_metrics, "anchor_hit_count")
+                > metric_int(source_set_metrics, "anchor_hit_count")
+            )
+        )
+        if (
+            answer_window_challenger.get("decision") == "source_set_preserved"
+            and answer_window_challenger.get("reason") == "required_slot_regression"
+            and source_evidence_pressure
+        ):
+            reasons.append("answer_window_required_slot_guarded_source_debt")
 
         if (
             assembly_debug.get("compiler_passthru_reason")
             == "COMPILER_PASSTHRU_BASELINE_COVERS_REQUIRED_SLOTS"
             and has_source_group_coherence
+            and not reasons
         ):
             return []
-        if "SOURCE_SET_CHALLENGER_PROMOTED" in category_hints and not unresolved_slots:
+        if "SOURCE_SET_CHALLENGER_PROMOTED" in category_hints and not unresolved_slots and not reasons:
             return []
         if top_bundles and not has_source_group_coherence:
             reasons.append("no_source_group_coherence")
@@ -1605,13 +1629,67 @@ class PithClient:
             answer_window = int((metadata or {}).get("answer_window") or 10)
             source_set_candidate_surface = normalised
             source_set_facets = variants
-            normalised, source_set_assembly_debug = assemble_beam_source_set_context(
+
+            def apply_answer_window_challenger(
+                source_set_normalised: list[dict[str, Any]],
+                candidate_surface: list[dict[str, Any]],
+                assembly_debug: dict[str, Any],
+                facets: list[tuple[str, str]],
+            ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+                packer_normalised, packer_debug = self._beam_pack_answer_window(
+                    candidate_surface,
+                    query,
+                    question_type,
+                    answer_window,
+                    max(top_k, 24),
+                )
+                source_set_metrics = evaluate_beam_answer_window_metrics_for_candidates(
+                    candidate_surface,
+                    query,
+                    question_type,
+                    assembly_debug.get("ordered_original_ranks", []),
+                    answer_window,
+                    facets=facets,
+                )
+                packer_metrics = evaluate_beam_answer_window_metrics_for_candidates(
+                    candidate_surface,
+                    query,
+                    question_type,
+                    packer_debug.get("ordered_original_ranks", []),
+                    answer_window,
+                    facets=facets,
+                )
+                challenger_debug = choose_beam_answer_window_challenger(
+                    assembly_debug,
+                    packer_debug,
+                    source_set_metrics,
+                    packer_metrics,
+                )
+                assembly_debug["answer_window_challenger"] = challenger_debug
+                if challenger_debug["decision"] == "packer_promoted":
+                    assembly_debug["packer_challenger_debug"] = packer_debug
+                    assembly_debug["ordered_original_ranks"] = packer_debug.get(
+                        "ordered_original_ranks", []
+                    )
+                    assembly_debug["selected_reasons"] = packer_debug.get(
+                        "selected_reasons", []
+                    )
+                    return packer_normalised, assembly_debug
+                return source_set_normalised, assembly_debug
+
+            source_set_normalised, source_set_assembly_debug = assemble_beam_source_set_context(
                 source_set_candidate_surface,
                 query,
                 question_type,
                 answer_window,
                 max(top_k, 24),
                 facets=variants,
+            )
+            normalised, source_set_assembly_debug = apply_answer_window_challenger(
+                source_set_normalised,
+                source_set_candidate_surface,
+                source_set_assembly_debug,
+                source_set_facets,
             )
             first_pass_assembly_debug = source_set_assembly_debug
             repair_queries = self._beam_candidate_recall_repair_queries(
@@ -1670,7 +1748,7 @@ class PithClient:
                     normalised = apply_candidate_scope_filter(normalised, "repair")
                     source_set_candidate_surface = normalised
                     source_set_facets = variants + repair_queries
-                    normalised, source_set_assembly_debug = assemble_beam_source_set_context(
+                    source_set_normalised, source_set_assembly_debug = assemble_beam_source_set_context(
                         source_set_candidate_surface,
                         query,
                         question_type,
@@ -1683,45 +1761,12 @@ class PithClient:
                         "trigger_reasons": candidate_recall_repair_debug["trigger_reasons"],
                         "unresolved_slots": first_pass_assembly_debug.get("unresolved_slots", []),
                     }
-            packer_normalised, packer_debug = self._beam_pack_answer_window(
-                source_set_candidate_surface,
-                query,
-                question_type,
-                answer_window,
-                max(top_k, 24),
-            )
-            source_set_metrics = evaluate_beam_answer_window_metrics_for_candidates(
-                source_set_candidate_surface,
-                query,
-                question_type,
-                source_set_assembly_debug.get("ordered_original_ranks", []),
-                answer_window,
-                facets=source_set_facets,
-            )
-            packer_metrics = evaluate_beam_answer_window_metrics_for_candidates(
-                source_set_candidate_surface,
-                query,
-                question_type,
-                packer_debug.get("ordered_original_ranks", []),
-                answer_window,
-                facets=source_set_facets,
-            )
-            challenger_debug = choose_beam_answer_window_challenger(
-                source_set_assembly_debug,
-                packer_debug,
-                source_set_metrics,
-                packer_metrics,
-            )
-            source_set_assembly_debug["answer_window_challenger"] = challenger_debug
-            if challenger_debug["decision"] == "packer_promoted":
-                normalised = packer_normalised
-                source_set_assembly_debug["packer_challenger_debug"] = packer_debug
-                source_set_assembly_debug["ordered_original_ranks"] = packer_debug.get(
-                    "ordered_original_ranks", []
-                )
-                source_set_assembly_debug["selected_reasons"] = packer_debug.get(
-                    "selected_reasons", []
-                )
+                    normalised, source_set_assembly_debug = apply_answer_window_challenger(
+                        source_set_normalised,
+                        source_set_candidate_surface,
+                        source_set_assembly_debug,
+                        source_set_facets,
+                    )
             if source_set_assembly_debug.get("fallback_reason") == "NO_BUNDLE_FORMED_FALLBACK":
                 fallback_normalised, fallback_debug = self._beam_pack_answer_window(
                     normalised,
