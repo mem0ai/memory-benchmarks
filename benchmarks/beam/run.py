@@ -1151,6 +1151,100 @@ def _classify_floor_breach_events(
     return {"fatal": fatal, "preserved": preserved}
 
 
+def _count_rows_if_table_exists(conn: sqlite3.Connection, table: str) -> int:
+    if not _table_exists(conn, table):
+        return 0
+    row = conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()
+    return int(row[0] or 0)
+
+
+def audit_pith_replay_seed(
+    db_path: str,
+    replay_mode: str,
+    *,
+    project_name: str,
+    run_id: str,
+    generated_at: str,
+) -> dict[str, Any]:
+    """Fail-closed launch audit for Pith-backed BEAM replay seed state."""
+    resolved_path = os.path.abspath(os.path.expanduser(db_path))
+    counts: dict[str, Any] = {
+        "concepts": 0,
+        "verbatim_fragments": 0,
+        "fts_verbatim": 0,
+        "fatal_floor_breach_sum": 0.0,
+        "fatal_floor_breach_events": 0,
+        "preserved_floor_breach_sum": 0.0,
+        "preserved_floor_breach_events": 0,
+    }
+    failures: list[str] = []
+    db_exists = os.path.exists(resolved_path)
+    db_size_bytes = os.path.getsize(resolved_path) if db_exists else 0
+
+    if replay_mode not in {"fresh", "same-substrate"}:
+        failures.append(f"invalid_replay_mode={replay_mode}")
+    elif db_exists:
+        try:
+            db_uri = Path(resolved_path).as_uri() + "?mode=ro"
+            with sqlite3.connect(db_uri, uri=True) as conn:
+                counts["concepts"] = _count_rows_if_table_exists(conn, "concepts")
+                counts["verbatim_fragments"] = _count_rows_if_table_exists(
+                    conn,
+                    "verbatim_fragments",
+                )
+                counts["fts_verbatim"] = _count_rows_if_table_exists(conn, "fts_verbatim")
+                floor_breach_events = _metric_events(
+                    conn,
+                    {"learn_budget_floor_breaches", "session_learn_floor_breach"},
+                )
+                floor_breach_classification = _classify_floor_breach_events(
+                    floor_breach_events
+                )
+                fatal_events = floor_breach_classification["fatal"]
+                preserved_events = floor_breach_classification["preserved"]
+                counts["fatal_floor_breach_sum"] = sum(
+                    float(event.get("value") or 0.0) for event in fatal_events
+                )
+                counts["fatal_floor_breach_events"] = len(fatal_events)
+                counts["preserved_floor_breach_sum"] = sum(
+                    float(event.get("value") or 0.0) for event in preserved_events
+                )
+                counts["preserved_floor_breach_events"] = len(preserved_events)
+        except sqlite3.Error as exc:
+            failures.append(f"seed_db_unreadable={exc}")
+
+    if replay_mode == "fresh":
+        if counts["concepts"] > 0:
+            failures.append(f"seed_concepts={counts['concepts']}")
+        if counts["verbatim_fragments"] > 0:
+            failures.append(f"seed_verbatim_fragments={counts['verbatim_fragments']}")
+        if counts["fts_verbatim"] > 0:
+            failures.append(f"seed_fts_verbatim={counts['fts_verbatim']}")
+        if counts["fatal_floor_breach_sum"] != 0:
+            failures.append(
+                f"seed_fatal_floor_breaches={counts['fatal_floor_breach_sum']:g}"
+            )
+
+    return {
+        "generated_at": generated_at,
+        "project_name": project_name,
+        "run_id": run_id,
+        "db_path": resolved_path,
+        "db_exists": db_exists,
+        "db_size_bytes": db_size_bytes,
+        "replay_mode": replay_mode,
+        "counts": counts,
+        "fresh_invariants": {
+            "requires_zero_concepts": True,
+            "requires_zero_verbatim_fragments": True,
+            "requires_zero_fts_verbatim": True,
+            "requires_zero_fatal_floor_breach_sum": True,
+        },
+        "failures": failures,
+        "passed": not failures,
+    }
+
+
 def compute_exact_source_coverage(
     conn: sqlite3.Connection,
     expected_source_turns: dict[str, str],
@@ -2411,6 +2505,23 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--pith-db-path", default=None,
                         help="Path to the Pith SQLite DB for protocol integrity checks")
     parser.add_argument(
+        "--pith-db-replay-mode",
+        choices=["fresh", "same-substrate"],
+        default="fresh",
+        help=(
+            "Pith DB replay substrate mode. Fresh requires an empty learned DB; "
+            "same-substrate records non-empty seed state for diagnostics."
+        ),
+    )
+    parser.add_argument(
+        "--pith-seed-manifest-path",
+        default=None,
+        help=(
+            "Path for Pith replay seed manifest JSON "
+            "(default: output_dir/pith_seed_manifest.json)"
+        ),
+    )
+    parser.add_argument(
         "--allow-incomplete-benchmark-env",
         action="store_true",
         help="Allow Pith runs with incomplete benchmark env as diagnostic-only output",
@@ -2498,6 +2609,19 @@ async def async_main() -> None:
     os.makedirs(output_dir, exist_ok=True)
     cache_dir = args.dataset_cache_dir or DEFAULT_DATASET_DIR
     pith_db_path = args.pith_db_path or os.getenv("PITH_DB_PATH")
+    backend = os.getenv("MEM0_BACKEND", args.backend)
+    benchmark_protocol: dict[str, Any] = {
+        "backend": backend,
+        "run_id": run_id,
+        "selector": None,
+        "env_snapshot": {
+            "PITH_BENCHMARK_MODE": os.getenv("PITH_BENCHMARK_MODE"),
+            "PITH_BENCHMARK_DEDUP_BYPASS": os.getenv("PITH_BENCHMARK_DEDUP_BYPASS"),
+            "PITH_MAX_INSIGHTS_PER_CALL": os.getenv("PITH_MAX_INSIGHTS_PER_CALL"),
+            "PITH_SESSION_LEARN_RATE_LIMIT": os.getenv("PITH_SESSION_LEARN_RATE_LIMIT"),
+            "PITH_DB_PATH": pith_db_path,
+        },
+    }
 
     print(f"BEAM Benchmark | project={args.project_name} run_id={run_id}")
     print(f"  Answerer: {args.answerer_model} ({args.provider})")
@@ -2507,6 +2631,67 @@ async def async_main() -> None:
     print(f"  Cutoffs: {args.top_k_cutoffs}")
     if args.question_ids_file:
         print(f"  Question IDs: {args.question_ids_file}")
+
+    if backend == "pith":
+        if not pith_db_path:
+            print("--pith-db-path or PITH_DB_PATH is required for --backend pith")
+            sys.exit(2)
+        pith_db_path = os.path.abspath(pith_db_path)
+        benchmark_protocol["env_snapshot"]["PITH_DB_PATH"] = pith_db_path
+        seed_manifest_path = args.pith_seed_manifest_path or os.path.join(
+            output_dir,
+            "pith_seed_manifest.json",
+        )
+        seed_manifest_path = os.path.abspath(seed_manifest_path)
+        seed_manifest = audit_pith_replay_seed(
+            pith_db_path,
+            args.pith_db_replay_mode,
+            project_name=args.project_name,
+            run_id=run_id,
+            generated_at=datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+        )
+        benchmark_protocol["seed_manifest"] = seed_manifest
+        benchmark_protocol["seed_manifest_path"] = seed_manifest_path
+        benchmark_protocol["pith_db_replay_mode"] = args.pith_db_replay_mode
+        print(f"  Pith DB replay mode: {args.pith_db_replay_mode}")
+        print(f"  Pith seed manifest: {seed_manifest_path}")
+        try:
+            save_result_json(seed_manifest_path, seed_manifest)
+        except OSError as exc:
+            seed_manifest["failures"].append(f"seed_manifest_unwritable={exc}")
+            seed_manifest["passed"] = False
+
+        if seed_manifest["failures"]:
+            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            failed_path = os.path.join(
+                args.output_dir,
+                f"beam_results_{timestamp}_seed_failed.json",
+            )
+            failure_payload = {
+                "metadata": {
+                    "benchmark": "beam",
+                    "project_name": args.project_name,
+                    "run_id": run_id,
+                    "timestamp": timestamp,
+                    "benchmark_protocol": benchmark_protocol,
+                },
+                "metrics_by_cutoff": {},
+                "evaluations": [],
+            }
+            try:
+                save_result_json(failed_path, failure_payload)
+            except OSError as exc:
+                print("\nPith replay seed preflight failed:")
+                for failure in seed_manifest["failures"]:
+                    print(f"  - {failure}")
+                print(f"  - seed_failure_report_unwritable={exc}")
+                return
+            print("\nPith replay seed preflight failed:")
+            for failure in seed_manifest["failures"]:
+                print(f"  - {failure}")
+            print(f"Seed manifest saved to: {seed_manifest_path}")
+            print(f"Seed failure report saved to: {failed_path}")
+            return
 
     # Download dataset
     dataset = download_dataset(chat_sizes, cache_dir, logger)
@@ -2522,6 +2707,7 @@ async def async_main() -> None:
     except ValueError as exc:
         print(f"ERROR: {exc}")
         sys.exit(2)
+    benchmark_protocol["selector"] = selector_summary
 
     if args.require_full_run_telemetry:
         strict_total_questions = 0
@@ -2554,19 +2740,6 @@ async def async_main() -> None:
             sys.exit(2)
 
     # Init clients
-    backend = os.getenv("MEM0_BACKEND", args.backend)
-    benchmark_protocol: dict[str, Any] = {
-        "backend": backend,
-        "run_id": run_id,
-        "selector": selector_summary,
-        "env_snapshot": {
-            "PITH_BENCHMARK_MODE": os.getenv("PITH_BENCHMARK_MODE"),
-            "PITH_BENCHMARK_DEDUP_BYPASS": os.getenv("PITH_BENCHMARK_DEDUP_BYPASS"),
-            "PITH_MAX_INSIGHTS_PER_CALL": os.getenv("PITH_MAX_INSIGHTS_PER_CALL"),
-            "PITH_SESSION_LEARN_RATE_LIMIT": os.getenv("PITH_SESSION_LEARN_RATE_LIMIT"),
-            "PITH_DB_PATH": pith_db_path,
-        },
-    }
     if backend == "pith":
         pith_api_key = args.pith_api_key or os.getenv("PITH_API_KEY")
         if not pith_api_key:
@@ -2575,8 +2748,6 @@ async def async_main() -> None:
         if not pith_db_path:
             print("--pith-db-path or PITH_DB_PATH is required for --backend pith")
             sys.exit(2)
-        pith_db_path = os.path.abspath(pith_db_path)
-        benchmark_protocol["env_snapshot"]["PITH_DB_PATH"] = pith_db_path
         env_gate = audit_pith_benchmark_env(
             benchmark_protocol["env_snapshot"],
             allow_incomplete=args.allow_incomplete_benchmark_env,

@@ -15,6 +15,7 @@ from benchmarks.beam.run import (
     _validate_runner_question_selector,
     audit_pith_benchmark_env,
     audit_pith_benchmark_db,
+    audit_pith_replay_seed,
     batch_to_chunks,
     collect_expected_observation_dates,
     compute_source_absence_diagnostics,
@@ -421,6 +422,158 @@ def test_audit_rejects_floor_breach_preservation_false_positives(
     assert "learn_budget_floor_breaches=1" in audit["failures"]
     assert len(audit["metrics"]["fatal_learn_floor_breach_events"]) == 1
     assert audit["metrics"]["preserved_learn_floor_breach_events"] == []
+
+
+def _seed_manifest(db_path: Path, replay_mode: str = "fresh") -> dict:
+    return audit_pith_replay_seed(
+        str(db_path),
+        replay_mode,
+        project_name="seed-test",
+        run_id="run123",
+        generated_at="2026-05-05T18:00:00Z",
+    )
+
+
+def test_pith_replay_seed_missing_db_passes_fresh(tmp_path) -> None:
+    manifest = _seed_manifest(tmp_path / "missing.db")
+
+    assert manifest["passed"] is True
+    assert manifest["db_exists"] is False
+    assert manifest["counts"]["concepts"] == 0
+    assert manifest["counts"]["verbatim_fragments"] == 0
+    assert manifest["counts"]["fts_verbatim"] == 0
+    assert manifest["counts"]["fatal_floor_breach_sum"] == 0.0
+
+
+def test_pith_replay_seed_empty_db_passes_fresh(tmp_path) -> None:
+    db_path = tmp_path / "pith.db"
+    conn = sqlite3.connect(db_path)
+    conn.commit()
+    conn.close()
+
+    manifest = _seed_manifest(db_path)
+
+    assert manifest["passed"] is True
+    assert manifest["db_exists"] is True
+    assert manifest["failures"] == []
+
+
+@pytest.mark.parametrize(
+    ("table", "failure"),
+    [
+        ("concepts", "seed_concepts=1"),
+        ("verbatim_fragments", "seed_verbatim_fragments=1"),
+        ("fts_verbatim", "seed_fts_verbatim=1"),
+    ],
+)
+def test_pith_replay_seed_fresh_rejects_learned_tables(
+    tmp_path,
+    table: str,
+    failure: str,
+) -> None:
+    db_path = tmp_path / "pith.db"
+    conn = sqlite3.connect(db_path)
+    conn.execute(f"CREATE TABLE {table} (content TEXT)")
+    conn.execute(f"INSERT INTO {table} VALUES ('prior learned content')")
+    conn.commit()
+    conn.close()
+
+    manifest = _seed_manifest(db_path)
+
+    assert manifest["passed"] is False
+    assert failure in manifest["failures"]
+
+
+def test_pith_replay_seed_fresh_rejects_fatal_floor_breach(tmp_path) -> None:
+    db_path = tmp_path / "pith.db"
+    conn = sqlite3.connect(db_path)
+    conn.execute(
+        "CREATE TABLE metrics (id INTEGER PRIMARY KEY, metric TEXT, value REAL, labels TEXT)"
+    )
+    conn.execute(
+        "INSERT INTO metrics (metric, value, labels) VALUES (?, ?, ?)",
+        (
+            "session_learn_floor_breach",
+            2,
+            json.dumps({"output_count": 0, "verbatim_attach_source": "orphan"}),
+        ),
+    )
+    conn.commit()
+    conn.close()
+
+    manifest = _seed_manifest(db_path)
+
+    assert manifest["passed"] is False
+    assert "seed_fatal_floor_breaches=2" in manifest["failures"]
+    assert manifest["counts"]["fatal_floor_breach_events"] == 1
+
+
+def test_pith_replay_seed_preserved_floor_breach_is_not_fatal(tmp_path) -> None:
+    db_path = tmp_path / "pith.db"
+    conn = sqlite3.connect(db_path)
+    conn.execute(
+        "CREATE TABLE metrics (id INTEGER PRIMARY KEY, metric TEXT, value REAL, labels TEXT)"
+    )
+    conn.execute(
+        "INSERT INTO metrics (metric, value, labels) VALUES (?, ?, ?)",
+        (
+            "session_learn_floor_breach",
+            1,
+            json.dumps(
+                {
+                    "output_count": 0,
+                    "fallback_preserved": True,
+                    "verbatim_attach_source": "session_fallback",
+                    "verbatim_attachment_count": 3,
+                    "verbatim_fragment_count": 3,
+                }
+            ),
+        ),
+    )
+    conn.commit()
+    conn.close()
+
+    manifest = _seed_manifest(db_path)
+
+    assert manifest["passed"] is True
+    assert manifest["counts"]["fatal_floor_breach_sum"] == 0.0
+    assert manifest["counts"]["preserved_floor_breach_sum"] == 1.0
+    assert manifest["counts"]["preserved_floor_breach_events"] == 1
+
+
+def test_pith_replay_seed_same_substrate_records_non_empty_state(tmp_path) -> None:
+    db_path = tmp_path / "pith.db"
+    conn = sqlite3.connect(db_path)
+    conn.execute("CREATE TABLE concepts (summary TEXT)")
+    conn.execute("INSERT INTO concepts VALUES ('prior concept')")
+    conn.commit()
+    conn.close()
+
+    manifest = _seed_manifest(db_path, replay_mode="same-substrate")
+
+    assert manifest["passed"] is True
+    assert manifest["replay_mode"] == "same-substrate"
+    assert manifest["counts"]["concepts"] == 1
+
+
+def test_pith_replay_seed_invalid_db_fails_closed(tmp_path) -> None:
+    db_path = tmp_path / "pith.db"
+    db_path.write_text("not sqlite", encoding="utf-8")
+
+    manifest = _seed_manifest(db_path)
+
+    assert manifest["passed"] is False
+    assert any(
+        failure.startswith("seed_db_unreadable=")
+        for failure in manifest["failures"]
+    )
+
+
+def test_pith_replay_seed_invalid_mode_fails_closed(tmp_path) -> None:
+    manifest = _seed_manifest(tmp_path / "missing.db", replay_mode="diagnostic")
+
+    assert manifest["passed"] is False
+    assert "invalid_replay_mode=diagnostic" in manifest["failures"]
 
 
 def _make_protocol_db(db_path, concept_rows: list[tuple[str, str, str, str | None]]) -> None:
