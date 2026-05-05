@@ -16,6 +16,7 @@ from benchmarks.beam.source_set_assembly import (
     assemble_beam_source_set_context,
     choose_beam_answer_window_challenger,
     evaluate_beam_answer_window_metrics_for_candidates,
+    merge_beam_late_source_pressure,
 )
 
 SOURCE_SET_REPLAY_FOCUS_CATEGORIES = (
@@ -131,6 +132,7 @@ def replay_evaluation(
     evaluation: dict[str, Any],
     answer_window: int,
     use_source_set_assembly: bool = False,
+    use_source_pressure_merge: bool = True,
 ) -> dict[str, Any]:
     """Replay context packing for one saved BEAM evaluation."""
     candidates, source_ranks, replay_surface = replay_candidate_surface(evaluation)
@@ -175,6 +177,25 @@ def replay_evaluation(
             debug["packer_challenger_debug"] = packer_debug
             debug["ordered_original_ranks"] = packer_debug.get("ordered_original_ranks", [])
             debug["selected_reasons"] = packer_debug.get("selected_reasons", [])
+        if use_source_pressure_merge:
+            pressure = merge_beam_late_source_pressure(
+                candidates,
+                str(evaluation.get("question", "")),
+                str(evaluation.get("question_type", "unknown")),
+                challenger_debug.get("selected_ordered_original_ranks", []),
+                answer_window,
+            )
+            debug["source_pressure_merge"] = pressure["debug"]
+            if pressure["debug"]["decision"] == "source_pressure_merged":
+                ordered_ranks = pressure.get("selected_ordered_original_ranks", [])
+                debug["ordered_original_ranks"] = ordered_ranks
+                reranked = [
+                    candidates[int(rank) - 1]
+                    for rank in ordered_ranks
+                    if 1 <= int(rank) <= len(candidates)
+                ]
+        else:
+            debug["source_pressure_merge"] = {"enabled": False}
     else:
         reranked, debug = PithClient._beam_pack_answer_window(
             candidates,
@@ -318,6 +339,7 @@ def replay_file(
     path: Path,
     answer_window: int,
     use_source_set_assembly: bool = False,
+    use_source_pressure_merge: bool = True,
 ) -> dict[str, Any]:
     data = json.loads(path.read_text())
     evaluations = data.get("evaluations") or []
@@ -326,6 +348,7 @@ def replay_file(
             evaluation,
             answer_window,
             use_source_set_assembly=use_source_set_assembly,
+            use_source_pressure_merge=use_source_pressure_merge,
         )
         for evaluation in evaluations
     ]
@@ -335,6 +358,7 @@ def replay_file(
         "metadata": metadata,
         "answer_window": answer_window,
         "strategy": "source_set_assembly" if use_source_set_assembly else "source_context_pack",
+        "source_pressure_merge": bool(use_source_set_assembly and use_source_pressure_merge),
         "evaluations": len(replayed),
         "summary": summarize_replay(replayed),
         "fallback_count": sum(
@@ -402,6 +426,7 @@ def main() -> None:
     parser.add_argument("--input", required=True, type=Path)
     parser.add_argument("--answer-window", default=10, type=int)
     parser.add_argument("--source-set-assembly", action="store_true")
+    parser.add_argument("--disable-beam-source-pressure-merge", action="store_true")
     parser.add_argument("--min-after-hits", default=None, type=int)
     parser.add_argument("--min-after-complete", default=None, type=int)
     parser.add_argument("--no-complete-regression", action="store_true")
@@ -412,6 +437,7 @@ def main() -> None:
         args.input,
         args.answer_window,
         use_source_set_assembly=args.source_set_assembly,
+        use_source_pressure_merge=not args.disable_beam_source_pressure_merge,
     )
     result["acceptance"] = evaluate_replay_acceptance(
         result,

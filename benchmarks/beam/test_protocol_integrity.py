@@ -36,6 +36,8 @@ from benchmarks.beam.replay_source_context_pack import (
 )
 from benchmarks.beam.source_set_assembly import (
     BeamCandidateCoverage,
+    MAX_SOURCE_PRESSURE_SCAN_CANDIDATES,
+    MAX_SOURCE_PRESSURE_SWAP_ATTEMPTS,
     _challenger_beats_baseline,
     assemble_beam_source_set_context,
     build_evidence_slots,
@@ -47,6 +49,7 @@ from benchmarks.beam.source_set_assembly import (
     evaluate_beam_answer_window_metrics_for_candidates,
     extract_evidence_atoms,
     extract_query_anchors,
+    merge_beam_late_source_pressure,
 )
 from benchmarks.common.mem0_client import format_search_results
 from benchmarks.common import pith_client as pith_client_module
@@ -1162,6 +1165,53 @@ def test_pith_search_wires_source_set_assembly_debug() -> None:
     assert result["query_debug"]["source_set_assembly"]["fallback_reason"] is None
 
 
+def test_pith_search_can_disable_source_pressure_merge() -> None:
+    client = PithClient()
+
+    async def fake_search(payload, _user_id):
+        if payload["message"] != "What happened with the Alpha rollout?":
+            return {"activated_concepts": []}
+        return {
+            "activated_concepts": [
+                {
+                    "concept_id": "c1",
+                    "summary": "I completed the Alpha rollout on 2024-01-01.",
+                    "relevance_score": 0.9,
+                    "confidence": 0.85,
+                    "original_date": "2024-01-01T00:00:00+00:00",
+                },
+                {
+                    "concept_id": "c2",
+                    "summary": "I failed the Alpha rollout verification on 2024-01-03.",
+                    "relevance_score": 0.8,
+                    "confidence": 0.85,
+                    "original_date": "2024-01-03T00:00:00+00:00",
+                },
+            ]
+        }
+
+    client._conversation_search = fake_search  # type: ignore[method-assign]
+    result = asyncio.run(
+        client.search(
+            "What happened with the Alpha rollout?",
+            "beam-user",
+            top_k=10,
+            metadata={
+                "benchmark": "beam",
+                "question_type": "contradiction_resolution",
+                "source_set_assembly": True,
+                "beam_source_pressure_merge": False,
+                "answer_window": 10,
+            },
+        )
+    )
+
+    assert (
+        result["query_debug"]["source_set_assembly"]["source_pressure_merge"]["enabled"]
+        is False
+    )
+
+
 def _candidate(idx: int, variants: list[str], created_at: str = "") -> dict:
     return {
         "memory": f"candidate {idx}",
@@ -1976,6 +2026,204 @@ def test_answer_window_challenger_promotes_marker_anchor_evidence() -> None:
     assert decision["reason"] == "source_marker_anchor_evidence_improved"
 
 
+def _source_pressure_candidate(
+    idx: int,
+    memory: str,
+    source_key: str = "",
+    score: float = 0.5,
+) -> dict:
+    candidate = _candidate(idx, ["raw"])
+    candidate.update(
+        {
+            "memory": memory,
+            "score": score,
+        }
+    )
+    if source_key:
+        candidate["beam_source_key"] = source_key
+        candidate["beam_source_turn_id"] = source_key
+    return candidate
+
+
+def test_source_pressure_merge_promotes_late_identity_without_slot_regression() -> None:
+    candidates = [
+        _source_pressure_candidate(
+            0,
+            "I completed the Alpha rollout and it passed on 2024-01-01. [observed: now]",
+            "100K_0:10",
+            0.92,
+        ),
+        _source_pressure_candidate(
+            1,
+            "I failed the Alpha rollout check on 2024-01-02. [observed: now]",
+            "100K_0:20",
+            0.91,
+        ),
+        _source_pressure_candidate(2, "generic filler", "", 0.20),
+        _source_pressure_candidate(
+            3,
+            "I completed the Alpha rollout follow-up with source detail on 2024-01-03. [observed: now]",
+            "100K_0:30",
+            0.60,
+        ),
+    ]
+
+    merged = merge_beam_late_source_pressure(
+        candidates,
+        "Did the Alpha rollout pass or fail?",
+        "contradiction_resolution",
+        [1, 2, 3, 4],
+        answer_window=3,
+    )
+
+    debug = merged["debug"]
+    assert debug["decision"] == "source_pressure_merged"
+    assert debug["accepted_swaps"] == 1
+    assert merged["selected_ordered_original_ranks"][:3] == [1, 2, 4]
+    assert debug["after_metrics"]["covered_required_slots"] >= debug["before_metrics"][
+        "covered_required_slots"
+    ]
+    assert debug["after_metrics"]["required_relation_bundle_count"] >= debug[
+        "before_metrics"
+    ]["required_relation_bundle_count"]
+    assert debug["used_gold"] is False
+
+
+def test_source_pressure_merge_rejects_required_slot_regression() -> None:
+    candidates = [
+        _source_pressure_candidate(
+            0,
+            "I completed the Alpha rollout and it passed on 2024-01-01. [observed: now]",
+            "100K_0:10",
+            0.92,
+        ),
+        _source_pressure_candidate(
+            1,
+            "I failed the Alpha rollout check on 2024-01-02. [observed: now]",
+            "100K_0:20",
+            0.91,
+        ),
+        _source_pressure_candidate(
+            2,
+            "I completed Alpha source detail on 2024-01-03. [observed: now]",
+            "100K_0:30",
+            0.60,
+        ),
+    ]
+
+    merged = merge_beam_late_source_pressure(
+        candidates,
+        "Did the Alpha rollout pass or fail?",
+        "contradiction_resolution",
+        [1, 2, 3],
+        answer_window=2,
+    )
+
+    assert merged["debug"]["decision"] == "source_pressure_preserved"
+    assert "required_slot_regression" in merged["debug"]["rejected_reasons"]
+    assert merged["selected_ordered_original_ranks"][:2] == [1, 2]
+
+
+def test_source_pressure_merge_rejects_duplicate_source_identity() -> None:
+    candidates = [
+        _source_pressure_candidate(
+            0,
+            "I completed the Alpha rollout and it passed on 2024-01-01. [observed: now]",
+            "100K_0:10",
+            0.92,
+        ),
+        _source_pressure_candidate(
+            1,
+            "I failed the Alpha rollout check on 2024-01-02. [observed: now]",
+            "100K_0:20",
+            0.91,
+        ),
+        _source_pressure_candidate(
+            2,
+            "I completed Alpha duplicate source detail on 2024-01-03. [observed: now]",
+            "100K_0:10",
+            0.60,
+        ),
+    ]
+
+    merged = merge_beam_late_source_pressure(
+        candidates,
+        "Did the Alpha rollout pass or fail?",
+        "contradiction_resolution",
+        [1, 2, 3],
+        answer_window=2,
+    )
+
+    assert merged["debug"]["decision"] == "source_pressure_preserved"
+    assert "duplicate_source_identity" in merged["debug"]["rejected_reasons"]
+
+
+def test_source_pressure_merge_respects_scan_and_swap_caps() -> None:
+    candidates = [
+        _source_pressure_candidate(
+            0,
+            "I completed Alpha and it passed on 2024-01-01. [observed: now]",
+            "100K_0:10",
+            0.92,
+        ),
+        _source_pressure_candidate(
+            1,
+            "I failed Alpha on 2024-01-02. [observed: now]",
+            "100K_0:20",
+            0.91,
+        ),
+        _source_pressure_candidate(2, "generic filler", "", 0.20),
+    ]
+    candidates.extend(
+        _source_pressure_candidate(
+            idx,
+            f"I completed Alpha source detail {idx} on 2024-01-{idx:02d}. [observed: now]",
+            f"100K_0:{idx}",
+            0.50,
+        )
+        for idx in range(3, 20)
+    )
+
+    merged = merge_beam_late_source_pressure(
+        candidates,
+        "Did Alpha pass or fail?",
+        "contradiction_resolution",
+        [1, 2, 3, *range(4, len(candidates) + 1)],
+        answer_window=3,
+        scan_limit=5,
+        swap_attempt_limit=2,
+    )
+
+    debug = merged["debug"]
+    assert debug["scan_limit"] == 5
+    assert debug["swap_attempt_limit"] == 2
+    assert debug["candidate_count"] <= 2
+    assert debug["attempted_swaps"] <= 2
+    assert MAX_SOURCE_PRESSURE_SCAN_CANDIDATES == 80
+    assert MAX_SOURCE_PRESSURE_SWAP_ATTEMPTS == 8
+
+
+def test_source_pressure_merge_runtime_sources_exclude_gold_fields() -> None:
+    sources = "\n".join(
+        [
+            inspect.getsource(merge_beam_late_source_pressure),
+            inspect.getsource(PithClient.search),
+        ]
+    )
+
+    for forbidden in [
+        "expected_sources",
+        "expected_source_movements",
+        "source_rank",
+        "source_ranks",
+        "rubric",
+        "generated_answer",
+        "judge",
+        "cutoff_results",
+    ]:
+        assert forbidden not in sources
+
+
 def test_contradiction_passthru_requires_source_identity_or_relation_bundle() -> None:
     candidates = [_candidate(0, ["raw"]), _candidate(1, ["raw"])]
     plan = build_beam_retrieval_plan(
@@ -2718,6 +2966,18 @@ def test_beam_source_set_assembly_arg_sets_flag(monkeypatch) -> None:
     args = parse_args()
 
     assert args.beam_source_set_assembly is True
+
+
+def test_disable_beam_source_pressure_merge_arg_sets_flag(monkeypatch) -> None:
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["run.py", "--project-name", "x", "--disable-beam-source-pressure-merge"],
+    )
+
+    args = parse_args()
+
+    assert args.disable_beam_source_pressure_merge is True
 
 
 def test_source_diagnostics_classifies_ranked_below_answer_cutoff() -> None:

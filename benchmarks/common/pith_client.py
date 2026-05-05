@@ -24,6 +24,7 @@ from benchmarks.beam.source_set_assembly import (
     assemble_beam_source_set_context,
     choose_beam_answer_window_challenger,
     evaluate_beam_answer_window_metrics_for_candidates,
+    merge_beam_late_source_pressure,
 )
 
 logger = logging.getLogger(__name__)
@@ -1666,6 +1667,7 @@ class PithClient:
                     packer_metrics,
                 )
                 assembly_debug["answer_window_challenger"] = challenger_debug
+                selected_normalised = source_set_normalised
                 if challenger_debug["decision"] == "packer_promoted":
                     assembly_debug["packer_challenger_debug"] = packer_debug
                     assembly_debug["ordered_original_ranks"] = packer_debug.get(
@@ -1674,8 +1676,43 @@ class PithClient:
                     assembly_debug["selected_reasons"] = packer_debug.get(
                         "selected_reasons", []
                     )
-                    return packer_normalised, assembly_debug
-                return source_set_normalised, assembly_debug
+                    selected_normalised = packer_normalised
+
+                source_pressure_enabled = bool(
+                    (metadata or {}).get("beam_source_pressure_merge", True)
+                )
+                if not source_pressure_enabled:
+                    assembly_debug["source_pressure_merge"] = {"enabled": False}
+                    return selected_normalised, assembly_debug
+
+                pressure = merge_beam_late_source_pressure(
+                    candidate_surface,
+                    query,
+                    question_type,
+                    challenger_debug.get("selected_ordered_original_ranks", []),
+                    answer_window,
+                    facets=facets,
+                )
+                assembly_debug["source_pressure_merge"] = pressure["debug"]
+                if pressure["debug"]["decision"] == "source_pressure_merged":
+                    ordered_ranks = pressure.get("selected_ordered_original_ranks", [])
+                    assembly_debug["ordered_original_ranks"] = ordered_ranks
+                    assembly_debug["selected_reasons"] = [
+                        {
+                            "id": candidate_surface[int(rank) - 1].get("id", ""),
+                            "from_rank": int(rank),
+                            "to_rank": to_rank,
+                            "reason": "late_source_pressure_merge",
+                        }
+                        for to_rank, rank in enumerate(ordered_ranks[:answer_window], start=1)
+                        if 1 <= int(rank) <= len(candidate_surface)
+                    ]
+                    return [
+                        candidate_surface[int(rank) - 1]
+                        for rank in ordered_ranks
+                        if 1 <= int(rank) <= len(candidate_surface)
+                    ], assembly_debug
+                return selected_normalised, assembly_debug
 
             source_set_normalised, source_set_assembly_debug = assemble_beam_source_set_context(
                 source_set_candidate_surface,

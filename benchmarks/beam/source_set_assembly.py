@@ -13,6 +13,8 @@ import time
 from typing import Any
 
 MAX_GROUPING_CANDIDATES = 80
+MAX_SOURCE_PRESSURE_SCAN_CANDIDATES = 80
+MAX_SOURCE_PRESSURE_SWAP_ATTEMPTS = 8
 SOURCE_SET_P95_TARGET_MS = 75.0
 BASELINE_PASSTHRU_REASON = "COMPILER_PASSTHRU_BASELINE_COVERS_REQUIRED_SLOTS"
 
@@ -759,6 +761,325 @@ def evaluate_beam_answer_window_metrics_for_candidates(
         bundles,
         answer_window,
     )
+
+
+def _source_pressure_candidate_value(
+    candidate: dict[str, Any],
+    coverage: BeamCandidateCoverage | None,
+    selected_identities: set[str],
+    rank: int,
+) -> tuple[int, float, int, float, float]:
+    identity = _source_identity_key(candidate)
+    evidence_features = coverage.evidence_features if coverage else {}
+    anchors = evidence_features.get("anchors", []) or []
+    source_like_score = float(evidence_features.get("source_like_score", 0.0) or 0.0)
+    coverage_score = float((coverage.coverage_score if coverage else 0.0) or 0.0)
+    return (
+        int(bool(identity and identity not in selected_identities)),
+        source_like_score,
+        len(anchors),
+        coverage_score,
+        max(0.0, 1.0 - (rank / max(1, MAX_SOURCE_PRESSURE_SCAN_CANDIDATES))),
+    )
+
+
+def _beam_late_source_pressure_candidates(
+    candidates: list[dict[str, Any]],
+    coverage_by_index: dict[int, BeamCandidateCoverage],
+    selected_ordered_original_ranks: list[int],
+    *,
+    scan_limit: int = MAX_SOURCE_PRESSURE_SCAN_CANDIDATES,
+) -> list[int]:
+    selected_indexes = set(
+        _indexes_from_ordered_ranks(
+            selected_ordered_original_ranks,
+            candidates,
+            len(selected_ordered_original_ranks) or len(candidates),
+        )
+    )
+    selected_identities = {
+        identity
+        for index in selected_indexes
+        for identity in (_source_identity_key(candidates[index]),)
+        if identity
+    }
+    ranked: list[tuple[tuple[int, float, int, float, float], int]] = []
+    for index, candidate in enumerate(candidates[: max(1, scan_limit)]):
+        if index in selected_indexes:
+            continue
+        coverage = coverage_by_index.get(index)
+        evidence_features = coverage.evidence_features if coverage else {}
+        identity = _source_identity_key(candidate)
+        source_like_score = float(evidence_features.get("source_like_score", 0.0) or 0.0)
+        anchors = evidence_features.get("anchors", []) or []
+        eligible = (
+            bool(identity and identity not in selected_identities)
+            or _source_marker_signal(candidate)
+            or bool(anchors)
+            or source_like_score >= 0.35
+        )
+        if not eligible:
+            continue
+        rank = index + 1
+        ranked.append(
+            (
+                _source_pressure_candidate_value(
+                    candidate,
+                    coverage,
+                    selected_identities,
+                    rank,
+                ),
+                rank,
+            )
+        )
+    ranked.sort(key=lambda item: (-item[0][0], -item[0][1], -item[0][2], -item[0][3], item[1]))
+    return [rank for _value, rank in ranked]
+
+
+def _beam_replace_rank(
+    selected_ordered_original_ranks: list[int],
+    removed_rank: int,
+    added_rank: int,
+) -> list[int]:
+    proposed = [
+        added_rank if int(rank) == int(removed_rank) else int(rank)
+        for rank in selected_ordered_original_ranks
+    ]
+    seen: set[int] = set()
+    deduped: list[int] = []
+    for rank in proposed:
+        if rank in seen:
+            continue
+        seen.add(rank)
+        deduped.append(rank)
+    return deduped
+
+
+def _beam_replaceable_ranks_by_weakness(
+    candidates: list[dict[str, Any]],
+    coverage_by_index: dict[int, BeamCandidateCoverage],
+    selected_ordered_original_ranks: list[int],
+    answer_window: int,
+) -> list[int]:
+    indexes = _indexes_from_ordered_ranks(
+        selected_ordered_original_ranks,
+        candidates,
+        answer_window,
+    )
+
+    def weakness(index: int) -> tuple[float, float, float, int]:
+        coverage = coverage_by_index.get(index)
+        coverage_score = float((coverage.coverage_score if coverage else 0.0) or 0.0)
+        source_like = float(
+            (coverage.evidence_features.get("source_like_score") if coverage else 0.0)
+            or 0.0
+        )
+        score = float(candidates[index].get("score", 0.0) or 0.0)
+        return (coverage_score, source_like, score, -index)
+
+    return [index + 1 for index in sorted(indexes, key=weakness)]
+
+
+def _beam_source_pressure_swap_allowed(
+    before_metrics: dict[str, Any],
+    after_metrics: dict[str, Any],
+    candidates: list[dict[str, Any]],
+    selected_ordered_original_ranks: list[int],
+    removed_rank: int,
+    added_rank: int,
+) -> tuple[bool, str]:
+    if after_metrics["covered_required_slots"] < before_metrics["covered_required_slots"]:
+        return False, "required_slot_regression"
+    if (
+        after_metrics["required_relation_bundle_count"]
+        < before_metrics["required_relation_bundle_count"]
+    ):
+        return False, "required_relation_bundle_regression"
+    if (
+        before_metrics.get("source_group_count", 0) > 1
+        and after_metrics.get("source_group_count", 0) < before_metrics.get("source_group_count", 0)
+    ):
+        return False, "source_group_regression"
+
+    selected_identities = {
+        identity
+        for rank in selected_ordered_original_ranks
+        for index in (int(rank) - 1,)
+        if 0 <= index < len(candidates)
+        for identity in (_source_identity_key(candidates[index]),)
+        if identity
+    }
+    added_index = int(added_rank) - 1
+    added_identity = (
+        _source_identity_key(candidates[added_index])
+        if 0 <= added_index < len(candidates)
+        else ""
+    )
+    if added_identity and added_identity in selected_identities:
+        return False, "duplicate_source_identity"
+
+    identity_improved = (
+        after_metrics.get("source_identity_count", 0)
+        > before_metrics.get("source_identity_count", 0)
+    )
+    marker_anchor_improved = (
+        after_metrics.get("source_identity_count", 0)
+        >= before_metrics.get("source_identity_count", 0)
+        and after_metrics.get("source_marker_count", 0)
+        > before_metrics.get("source_marker_count", 0)
+        and after_metrics.get("anchor_hit_count", 0)
+        > before_metrics.get("anchor_hit_count", 0)
+    )
+    if not (identity_improved or marker_anchor_improved):
+        return False, "source_pressure_not_improved"
+
+    removed_index = int(removed_rank) - 1
+    removed_high_confidence = (
+        0 <= removed_index < len(candidates)
+        and float(candidates[removed_index].get("score", 0.0) or 0.0) >= 0.7
+    )
+    if removed_high_confidence and not identity_improved:
+        return False, "high_confidence_displacement_without_identity_gain"
+    if (
+        after_metrics["displaced_high_confidence_count"]
+        > before_metrics["displaced_high_confidence_count"]
+        and not identity_improved
+    ):
+        return False, "high_confidence_displacement_without_identity_gain"
+    return True, "source_pressure_improved"
+
+
+def merge_beam_late_source_pressure(
+    candidates: list[dict[str, Any]],
+    query: str,
+    question_type: str,
+    selected_ordered_original_ranks: list[int],
+    answer_window: int,
+    facets: list[tuple[str, str]] | tuple[tuple[str, str], ...] | None = None,
+    *,
+    scan_limit: int = MAX_SOURCE_PRESSURE_SCAN_CANDIDATES,
+    swap_attempt_limit: int = MAX_SOURCE_PRESSURE_SWAP_ATTEMPTS,
+) -> dict[str, Any]:
+    """Apply bounded, slot-preserving late source-pressure swaps."""
+    selected = [
+        rank
+        for rank in selected_ordered_original_ranks
+        if 1 <= int(rank) <= len(candidates)
+    ][:answer_window]
+    if not selected:
+        selected = list(range(1, min(answer_window, len(candidates)) + 1))
+
+    plan = build_beam_retrieval_plan(query, question_type, answer_window, facets=facets)
+    slots = build_evidence_slots(plan, extract_query_anchors(query))
+    atoms = extract_evidence_atoms(candidates, query)
+    coverage = compute_all_candidate_coverage(atoms, slots)
+    coverage_by_index = {
+        item.candidate_index: item
+        for item in coverage
+        if item.candidate_index < len(candidates)
+    }
+    required_slots = {
+        slot_id
+        for item in coverage_by_index.values()
+        for slot_id in item.slot_ids
+        if not slot_id.endswith("_context")
+    }
+    bundles = build_beam_source_set_bundles(candidates, atoms, plan)
+
+    def metrics_for(ranks: list[int]) -> dict[str, Any]:
+        return evaluate_beam_source_window_metrics(
+            ranks,
+            candidates,
+            coverage_by_index,
+            required_slots,
+            set(plan.required_relations),
+            bundles,
+            answer_window,
+        )
+
+    before_metrics = metrics_for(selected)
+    current_metrics = before_metrics
+    pressure_candidates = _beam_late_source_pressure_candidates(
+        candidates,
+        coverage_by_index,
+        selected,
+        scan_limit=scan_limit,
+    )
+    rejected_reasons: list[str] = []
+    accepted_swaps: list[dict[str, Any]] = []
+    attempted_swaps = 0
+
+    for candidate_rank in pressure_candidates[: max(0, swap_attempt_limit)]:
+        if attempted_swaps >= swap_attempt_limit:
+            break
+        replacement_ranks = _beam_replaceable_ranks_by_weakness(
+            candidates,
+            coverage_by_index,
+            selected,
+            answer_window,
+        )
+        accepted_this_candidate = False
+        for removed_rank in replacement_ranks:
+            if attempted_swaps >= swap_attempt_limit:
+                break
+            attempted_swaps += 1
+            proposed = _beam_replace_rank(selected, removed_rank, candidate_rank)
+            after_metrics = metrics_for(proposed)
+            accepted, reason = _beam_source_pressure_swap_allowed(
+                current_metrics,
+                after_metrics,
+                candidates,
+                selected,
+                removed_rank,
+                candidate_rank,
+            )
+            if accepted:
+                selected = proposed
+                current_metrics = after_metrics
+                accepted_swaps.append(
+                    {
+                        "removed_rank": removed_rank,
+                        "added_rank": candidate_rank,
+                        "reason": reason,
+                    }
+                )
+                accepted_this_candidate = True
+                break
+            rejected_reasons.append(reason)
+        if accepted_this_candidate and attempted_swaps >= swap_attempt_limit:
+            break
+
+    decision = "source_pressure_merged" if accepted_swaps else (
+        "source_pressure_preserved" if pressure_candidates else "source_pressure_unavailable"
+    )
+    full_order = selected + [
+        rank
+        for rank in selected_ordered_original_ranks
+        if 1 <= int(rank) <= len(candidates) and int(rank) not in set(selected)
+    ]
+    full_order.extend(
+        rank
+        for rank in range(1, len(candidates) + 1)
+        if rank not in set(full_order)
+    )
+    return {
+        "selected_ordered_original_ranks": full_order,
+        "debug": {
+            "enabled": True,
+            "decision": decision,
+            "scan_limit": scan_limit,
+            "swap_attempt_limit": swap_attempt_limit,
+            "candidate_count": len(pressure_candidates),
+            "attempted_swaps": attempted_swaps,
+            "accepted_swaps": len(accepted_swaps),
+            "accepted_swap_details": accepted_swaps,
+            "rejected_reasons": rejected_reasons,
+            "before_metrics": before_metrics,
+            "after_metrics": current_metrics,
+            "selected_ordered_original_ranks": full_order,
+            "used_gold": False,
+        },
+    }
 
 
 def choose_beam_answer_window_challenger(

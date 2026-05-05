@@ -1935,6 +1935,7 @@ async def retrieve_question_candidates(
     beam_source_set_rerank: bool = False,
     beam_source_context_pack: bool = False,
     beam_source_set_assembly: bool = False,
+    beam_source_pressure_merge: bool = True,
 ) -> dict[str, Any]:
     """Run BEAM search and source diagnostics without answer or judge calls.
 
@@ -1962,6 +1963,7 @@ async def retrieve_question_candidates(
             "question_type": question_type,
             "source_context_pack": beam_source_context_pack,
             "source_set_assembly": beam_source_set_assembly,
+            "beam_source_pressure_merge": beam_source_pressure_merge,
             "source_chat_ids": question_data.get("source_chat_ids", []),
         },
     )
@@ -2150,6 +2152,7 @@ async def process_question(
     beam_source_set_rerank: bool = False,
     beam_source_context_pack: bool = False,
     beam_source_set_assembly: bool = False,
+    beam_source_pressure_merge: bool = True,
 ) -> dict[str, Any]:
     """Process a single question: search + optional answer/judge scoring."""
     result = await retrieve_question_candidates(
@@ -2168,6 +2171,7 @@ async def process_question(
         beam_source_set_rerank=beam_source_set_rerank,
         beam_source_context_pack=beam_source_context_pack,
         beam_source_set_assembly=beam_source_set_assembly,
+        beam_source_pressure_merge=beam_source_pressure_merge,
     )
     if predict_only:
         return result
@@ -2337,6 +2341,11 @@ def parse_args() -> argparse.Namespace:
         "--beam-source-set-assembly",
         action="store_true",
         help="Enable benchmark-only BEAM source-set assembly compiler",
+    )
+    parser.add_argument(
+        "--disable-beam-source-pressure-merge",
+        action="store_true",
+        help="Disable BEAM source-pressure merge while keeping source-set assembly enabled",
     )
     parser.add_argument(
         "--require-source-recall-gate",
@@ -2836,6 +2845,7 @@ async def async_main() -> None:
                             beam_source_set_rerank=args.beam_source_set_rerank,
                             beam_source_context_pack=args.beam_source_context_pack,
                             beam_source_set_assembly=args.beam_source_set_assembly,
+                            beam_source_pressure_merge=not args.disable_beam_source_pressure_merge,
                         )
                     else:
                         answerer_client, judge_client = get_llm_clients()
@@ -2859,6 +2869,7 @@ async def async_main() -> None:
                             beam_source_set_rerank=args.beam_source_set_rerank,
                             beam_source_context_pack=args.beam_source_context_pack,
                             beam_source_set_assembly=args.beam_source_set_assembly,
+                            beam_source_pressure_merge=not args.disable_beam_source_pressure_merge,
                         )
 
                     # Save per-question checkpoint
