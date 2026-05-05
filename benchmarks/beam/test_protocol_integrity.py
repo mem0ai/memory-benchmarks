@@ -735,6 +735,154 @@ def test_batch_to_chunks_preserves_source_identity_with_backward_defaults() -> N
     assert keyed_chunks[0][0]["beam_source_batch_idx"] == 2
 
 
+def test_batch_to_chunks_preserves_duplicate_source_aliases_across_chunks() -> None:
+    chunks = batch_to_chunks(
+        [
+            {"id": 174, "role": "user", "content": "Enable 2FA for every platform."},
+            {"id": 175, "role": "assistant", "content": "I will help with that."},
+            {"id": 180, "role": "user", "content": "  Enable 2FA for every platform.  "},
+        ],
+        chunk_size=2,
+        chat_size="100K",
+        conv_idx=10,
+    )
+    messages = [message for chunk in chunks for message in chunk]
+
+    first = messages[0]
+    duplicate = messages[2]
+    assert first["beam_source_aliases"] == [
+        {
+            "beam_source_key": "100K_10:180",
+            "beam_source_turn_id": "180",
+            "beam_source_role": "user",
+        }
+    ]
+    assert duplicate["beam_source_aliases"] == [
+        {
+            "beam_source_key": "100K_10:174",
+            "beam_source_turn_id": "174",
+            "beam_source_role": "user",
+        }
+    ]
+
+
+def test_source_extracted_concepts_preserves_duplicate_aliases() -> None:
+    concepts = PithClient._source_extracted_concepts(
+        [
+            {
+                "role": "user",
+                "content": "Enable 2FA for every platform and user account.",
+                "beam_source_key": "100K_10:174",
+                "beam_source_turn_id": "174",
+                "beam_source_aliases": [
+                    {
+                        "beam_source_key": "100K_10:180",
+                        "beam_source_turn_id": "180",
+                        "beam_source_role": "user",
+                    }
+                ],
+            }
+        ]
+    )
+
+    assert concepts[0]["beam_source_aliases"] == [
+        {
+            "beam_source_key": "100K_10:180",
+            "beam_source_turn_id": "180",
+            "beam_source_role": "user",
+        }
+    ]
+
+
+def _write_bridge_test_db(
+    db_path: Path,
+    *,
+    source_reference: str = "session:abc",
+    source_subject_key: str = "shared-subject",
+    source_summary: str = "I have not tested the integration before.",
+) -> None:
+    conn = sqlite3.connect(db_path)
+    conn.execute(
+        "CREATE TABLE concepts (id TEXT PRIMARY KEY, data TEXT NOT NULL, subject_key TEXT, status TEXT)"
+    )
+    derivative = {
+        "summary": "I have not tested the integration before.",
+        "evidence": [{"source_reference": "session:abc"}],
+        "subject_key": "shared-subject",
+    }
+    source = {
+        "summary": source_summary,
+        "signals": ["beam_source_message"],
+        "evidence": [{"source_reference": source_reference}],
+        "metadata": {
+            "beam_source_message": True,
+            "beam_source_key": "100K_2:120",
+            "beam_source_turn_id": "120",
+            "beam_source_role": "user",
+        },
+        "subject_key": source_subject_key,
+    }
+    conn.execute(
+        "INSERT INTO concepts(id, data, subject_key, status) VALUES (?, ?, ?, 'active')",
+        ("derivative", json.dumps(derivative), "shared-subject"),
+    )
+    conn.execute(
+        "INSERT INTO concepts(id, data, subject_key, status) VALUES (?, ?, ?, 'active')",
+        ("source", json.dumps(source), source_subject_key),
+    )
+    conn.commit()
+    conn.close()
+
+
+def test_source_identity_bridge_recovers_source_backed_companion(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db_path = tmp_path / "pith.db"
+    _write_bridge_test_db(db_path)
+    PithClient._beam_companion_identity_cache.clear()
+    monkeypatch.setenv("PITH_BENCHMARK_MODE", "true")
+    monkeypatch.setenv("PITH_DB_PATH", str(db_path))
+
+    identity = PithClient._beam_source_identity_from_concept({"concept_id": "derivative"})
+
+    assert identity == {
+        "beam_source_key": "100K_2:120",
+        "beam_source_turn_id": "120",
+        "beam_source_role": "user",
+    }
+
+
+def test_source_identity_bridge_rejects_wrong_source_reference(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db_path = tmp_path / "pith.db"
+    _write_bridge_test_db(db_path, source_reference="session:other")
+    PithClient._beam_companion_identity_cache.clear()
+    monkeypatch.setenv("PITH_BENCHMARK_MODE", "true")
+    monkeypatch.setenv("PITH_DB_PATH", str(db_path))
+
+    assert PithClient._beam_source_identity_from_concept({"concept_id": "derivative"}) == {}
+
+
+def test_source_identity_bridge_rejects_subject_key_collision(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db_path = tmp_path / "pith.db"
+    _write_bridge_test_db(
+        db_path,
+        source_subject_key="other-subject",
+        source_summary="A completely different source message about deployment windows.",
+    )
+    PithClient._beam_companion_identity_cache.clear()
+    monkeypatch.setenv("PITH_BENCHMARK_MODE", "true")
+    monkeypatch.setenv("PITH_DB_PATH", str(db_path))
+
+    assert PithClient._beam_source_identity_from_concept({"concept_id": "derivative"}) == {}
+
+
 def test_pith_search_prefers_benchmark_metadata_date() -> None:
     client = PithClient()
 

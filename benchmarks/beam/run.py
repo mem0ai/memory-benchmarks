@@ -273,6 +273,53 @@ def parse_beam_chat(chat_data: Any) -> list[list[dict]]:
     return []
 
 
+def _normalise_source_alias_content(content: str) -> str:
+    """Normalize BEAM source text for exact duplicate alias grouping."""
+    return re.sub(r"\s+", " ", content or "").strip().lower()
+
+
+def _source_alias_payload(message: dict[str, Any]) -> dict[str, str]:
+    payload: dict[str, str] = {}
+    for key in ("beam_source_key", "beam_source_turn_id", "beam_source_role"):
+        value = message.get(key)
+        if value is not None and value != "":
+            payload[key] = str(value)
+    return payload
+
+
+def _add_duplicate_source_aliases(messages: list[dict[str, Any]]) -> None:
+    """Attach aliases for exact duplicate BEAM source messages before chunking."""
+    groups: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for message in messages:
+        content_key = _normalise_source_alias_content(str(message.get("content", "") or ""))
+        if content_key and _source_alias_payload(message):
+            groups[content_key].append(message)
+
+    for group in groups.values():
+        if len(group) < 2:
+            continue
+        identities = [_source_alias_payload(message) for message in group]
+        for message in group:
+            own_identity = _source_alias_payload(message)
+            aliases = [
+                identity
+                for identity in identities
+                if identity
+                and (
+                    identity.get("beam_source_key"),
+                    identity.get("beam_source_turn_id"),
+                    identity.get("beam_source_role"),
+                )
+                != (
+                    own_identity.get("beam_source_key"),
+                    own_identity.get("beam_source_turn_id"),
+                    own_identity.get("beam_source_role"),
+                )
+            ]
+            if aliases:
+                message["beam_source_aliases"] = PithClient._beam_dedupe_source_aliases(aliases)
+
+
 def batch_to_chunks(
     turns: list[dict],
     chunk_size: int = CHUNK_SIZE,
@@ -305,6 +352,8 @@ def batch_to_chunks(
             if chat_size is not None and conv_idx is not None:
                 message["beam_source_key"] = f"{chat_size}_{conv_idx}:{source_id_text}"
         messages.append(message)
+
+    _add_duplicate_source_aliases(messages)
 
     chunks: list[list[dict]] = []
     for i in range(0, len(messages), chunk_size):

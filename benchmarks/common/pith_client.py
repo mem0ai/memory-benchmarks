@@ -11,10 +11,13 @@ Initial spike scope:
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import re
+import sqlite3
 import time
+from pathlib import Path
 from typing import Any
 
 import aiohttp
@@ -80,6 +83,8 @@ _BEAM_VERBATIM_FRAGMENT_CHARS = 500
 
 class PithClient:
     """Thin async client that matches the Mem0 runner contract."""
+
+    _beam_companion_identity_cache: dict[tuple[str, str, tuple[str, ...], str], dict[str, Any]] = {}
 
     def __init__(
         self,
@@ -224,6 +229,9 @@ class PithClient:
                 if value is not None and value != "":
                     concept["metadata"][key] = value
                     concept[key] = value
+            aliases = msg.get("beam_source_aliases")
+            if isinstance(aliases, list) and aliases:
+                concept["beam_source_aliases"] = PithClient._beam_dedupe_source_aliases(aliases)
             if observation_date:
                 concept["original_date"] = observation_date
                 concept["metadata"]["benchmark_observation_date"] = observation_date
@@ -316,8 +324,8 @@ class PithClient:
         return deduped
 
     @staticmethod
-    def _beam_source_identity_from_concept(c: dict[str, Any]) -> dict[str, Any]:
-        """Extract BEAM source identity from concept surfaces and nested payloads."""
+    def _beam_direct_source_identity_from_concept(c: dict[str, Any]) -> dict[str, Any]:
+        """Extract BEAM source identity without DB-backed companion recovery."""
         identity: dict[str, Any] = {}
         containers: list[dict[str, Any]] = [c]
         metadata = c.get("metadata")
@@ -367,6 +375,175 @@ class PithClient:
         if aliases:
             identity["beam_source_aliases"] = aliases
         return identity
+
+    @staticmethod
+    def _beam_concept_subject_key(c: dict[str, Any]) -> str:
+        data = c.get("data") if isinstance(c.get("data"), dict) else {}
+        for value in (c.get("subject_key"), data.get("subject_key")):
+            if value:
+                return str(value)
+        return ""
+
+    @staticmethod
+    def _beam_concept_summary(c: dict[str, Any]) -> str:
+        data = c.get("data") if isinstance(c.get("data"), dict) else {}
+        for value in (c.get("summary"), data.get("summary")):
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+        return ""
+
+    @staticmethod
+    def _beam_bridge_text_compatible(candidate: dict[str, Any], companion: dict[str, Any]) -> bool:
+        candidate_text = PithClient._beam_normalise_text(PithClient._beam_concept_summary(candidate))
+        companion_text = PithClient._beam_normalise_text(PithClient._beam_concept_summary(companion))
+        if len(candidate_text) < 24 or len(companion_text) < 24:
+            return False
+        return candidate_text in companion_text or companion_text in candidate_text
+
+    @staticmethod
+    def _beam_evidence_source_references(c: dict[str, Any]) -> tuple[str, ...]:
+        references: set[str] = set()
+        data = c.get("data") if isinstance(c.get("data"), dict) else {}
+        for evidence_list in (c.get("evidence"), data.get("evidence")):
+            if not isinstance(evidence_list, list):
+                continue
+            for evidence in evidence_list:
+                if not isinstance(evidence, dict):
+                    continue
+                source_reference = evidence.get("source_reference")
+                if source_reference:
+                    references.add(str(source_reference))
+        return tuple(sorted(references))
+
+    @staticmethod
+    def _beam_source_message_concept(c: dict[str, Any]) -> bool:
+        data = c.get("data") if isinstance(c.get("data"), dict) else {}
+        metadata = c.get("metadata") if isinstance(c.get("metadata"), dict) else {}
+        data_metadata = data.get("metadata") if isinstance(data.get("metadata"), dict) else {}
+        signals = c.get("signals")
+        data_signals = data.get("signals")
+        return bool(
+            (isinstance(signals, list) and "beam_source_message" in signals)
+            or (isinstance(data_signals, list) and "beam_source_message" in data_signals)
+            or c.get("beam_source_message") is True
+            or data.get("beam_source_message") is True
+            or metadata.get("beam_source_message") is True
+            or data_metadata.get("beam_source_message") is True
+        )
+
+    @staticmethod
+    def _beam_load_concept_from_db(db_path: str, concept_id: str) -> dict[str, Any]:
+        if not db_path or not concept_id:
+            return {}
+        try:
+            db_uri = f"{Path(db_path).resolve().as_uri()}?mode=ro&immutable=1"
+            with sqlite3.connect(db_uri, uri=True, timeout=1.0) as conn:
+                row = conn.execute(
+                    "SELECT data, subject_key FROM concepts WHERE id = ?",
+                    (concept_id,),
+                ).fetchone()
+        except sqlite3.Error:
+            return {}
+        if not row:
+            return {}
+        try:
+            payload = json.loads(row[0] or "{}")
+        except json.JSONDecodeError:
+            return {}
+        if isinstance(payload, dict) and row[1] and not payload.get("subject_key"):
+            payload["subject_key"] = row[1]
+        return payload if isinstance(payload, dict) else {}
+
+    @classmethod
+    def _beam_source_identity_from_companion_db(cls, c: dict[str, Any]) -> dict[str, Any]:
+        if os.getenv("PITH_BENCHMARK_MODE", "").lower() not in {"1", "true", "yes"}:
+            return {}
+        db_path = os.getenv("PITH_DB_PATH", "")
+        if not db_path or not Path(db_path).exists():
+            return {}
+
+        concept_payload = c
+        concept_id = str(c.get("concept_id") or c.get("id") or "")
+        if not cls._beam_concept_subject_key(concept_payload):
+            db_payload = cls._beam_load_concept_from_db(db_path, concept_id)
+            if db_payload:
+                concept_payload = {**db_payload, "concept_id": concept_id}
+
+        subject_key = cls._beam_concept_subject_key(concept_payload)
+        source_references = cls._beam_evidence_source_references(concept_payload)
+        if not source_references:
+            return {}
+
+        cache_key = (str(Path(db_path).resolve()), subject_key, source_references, concept_id)
+        if cache_key in cls._beam_companion_identity_cache:
+            return dict(cls._beam_companion_identity_cache[cache_key])
+
+        identities: list[dict[str, Any]] = []
+        try:
+            db_uri = f"{Path(db_path).resolve().as_uri()}?mode=ro&immutable=1"
+            with sqlite3.connect(db_uri, uri=True, timeout=1.0) as conn:
+                for source_reference in source_references:
+                    rows = conn.execute(
+                        """
+                        SELECT id, data, subject_key
+                        FROM concepts
+                        WHERE id != ?
+                          AND data LIKE '%beam_source_message%'
+                          AND data LIKE ?
+                        """,
+                        (concept_id, f"%{source_reference}%"),
+                    ).fetchall()
+                    for row_id, row_data, row_subject_key in rows:
+                        try:
+                            companion = json.loads(row_data or "{}")
+                        except json.JSONDecodeError:
+                            continue
+                        if not isinstance(companion, dict):
+                            continue
+                        companion["concept_id"] = row_id
+                        if row_subject_key and not companion.get("subject_key"):
+                            companion["subject_key"] = row_subject_key
+                        if not cls._beam_source_message_concept(companion):
+                            continue
+                        companion_subject_key = cls._beam_concept_subject_key(companion)
+                        if not (
+                            subject_key
+                            and companion_subject_key
+                            and companion_subject_key == subject_key
+                        ) and not cls._beam_bridge_text_compatible(concept_payload, companion):
+                            continue
+                        identity = cls._beam_direct_source_identity_from_concept(companion)
+                        if identity:
+                            identities.append(identity)
+        except sqlite3.Error:
+            return {}
+
+        aliases = cls._beam_dedupe_source_aliases(
+            sorted(
+                identities,
+                key=lambda item: (
+                    str(item.get("beam_source_key") or ""),
+                    str(item.get("beam_source_turn_id") or ""),
+                    str(item.get("beam_source_role") or ""),
+                ),
+            )
+        )
+        if len(aliases) == 1:
+            result: dict[str, Any] = dict(aliases[0])
+        elif aliases:
+            result = {"beam_source_aliases": aliases}
+        else:
+            result = {}
+        cls._beam_companion_identity_cache[cache_key] = dict(result)
+        return result
+
+    @classmethod
+    def _beam_source_identity_from_concept(cls, c: dict[str, Any]) -> dict[str, Any]:
+        """Extract BEAM source identity from concept surfaces and DB-backed companions."""
+        identity = cls._beam_direct_source_identity_from_concept(c)
+        if identity:
+            return identity
+        return cls._beam_source_identity_from_companion_db(c)
 
     @staticmethod
     def _chunk_to_exchange(messages: list[dict[str, Any]]) -> tuple[str, str]:
