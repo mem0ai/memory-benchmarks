@@ -452,6 +452,135 @@ def _identity_matches_source(record: dict[str, Any], identity: dict[str, Any]) -
     )
 
 
+def _source_contract_evidence(
+    reason: str,
+    source: dict[str, Any] | None = None,
+    row: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    evidence: dict[str, Any] = {"reason": reason}
+    if source:
+        snippet_identity = source.get("snippet_identity") or {}
+        evidence.update(
+            {
+                "source_key": str(source.get("source_key", "") or ""),
+                "ref_index": source.get("ref_index"),
+                "identity_rank": _optional_int(source.get("identity_rank")),
+                "snippet_rank": _optional_int(source.get("snippet_rank")),
+                "snippet_source_key": str(
+                    snippet_identity.get("beam_source_key")
+                    or snippet_identity.get("source_key")
+                    or ""
+                ),
+            }
+        )
+    if row:
+        evidence.update(
+            {
+                "rank": _optional_int(row.get("rank")),
+                "source_key": str(row.get("source_key", "") or ""),
+                "diagnostic_source_ref_index": row.get("diagnostic_source_ref_index"),
+            }
+        )
+    return {
+        key: value
+        for key, value in evidence.items()
+        if value is not None and value != ""
+    }
+
+
+def _source_contract_diagnostics(
+    source_records: list[dict[str, Any]],
+    feature_matrix: list[dict[str, Any]],
+) -> dict[str, Any]:
+    review_reasons: list[str] = []
+    behavior_candidate_reasons: list[str] = []
+    evidence: list[dict[str, Any]] = []
+
+    for source in source_records:
+        if source.get("source_hit_mode") == "identity":
+            continue
+        identity_rank = _optional_int(source.get("identity_rank"))
+        snippet_rank = _optional_int(source.get("snippet_rank"))
+        snippet_identity = source.get("snippet_identity") or {}
+        if (
+            identity_rank is not None
+            and snippet_rank is not None
+            and snippet_rank != identity_rank
+            and snippet_identity
+            and not _identity_matches_source(source, snippet_identity)
+        ):
+            review_reasons.append("SNIPPET_IDENTITY_MISMATCH")
+            evidence.append(
+                _source_contract_evidence("SNIPPET_IDENTITY_MISMATCH", source=source)
+            )
+            continue
+        if (
+            identity_rank is not None
+            and snippet_rank is not None
+            and identity_rank == snippet_rank
+            and snippet_identity
+            and _identity_matches_source(source, snippet_identity)
+        ):
+            behavior_candidate_reasons.append("EXACT_IDENTITY_BELOW_CUTOFF")
+            evidence.append(
+                _source_contract_evidence("EXACT_IDENTITY_BELOW_CUTOFF", source=source)
+            )
+
+    for row in feature_matrix:
+        if row.get("oracle_inserted") and not row.get(
+            "diagnostic_matches_expected_identity"
+        ):
+            review_reasons.append("ORACLE_INSERT_IDENTITY_MISMATCH")
+            evidence.append(
+                _source_contract_evidence(
+                    "ORACLE_INSERT_IDENTITY_MISMATCH",
+                    row=row,
+                )
+            )
+
+    if review_reasons:
+        review_state = "review_required"
+    elif behavior_candidate_reasons:
+        review_state = "review_clean_behavior_candidate"
+    else:
+        review_state = "review_required"
+        review_reasons.append("INCOMPLETE_SOURCE_CONTRACT_DIAGNOSTICS")
+        evidence.append(
+            _source_contract_evidence("INCOMPLETE_SOURCE_CONTRACT_DIAGNOSTICS")
+        )
+
+    return {
+        "review_state": review_state,
+        "review_required": review_state == "review_required",
+        "review_reasons": sorted(set(review_reasons)),
+        "behavior_candidate_reasons": sorted(set(behavior_candidate_reasons)),
+        "evidence": evidence,
+    }
+
+
+def _source_contract_summary(targets: list[dict[str, Any]]) -> dict[str, Any]:
+    review_required_ids: list[str] = []
+    behavior_candidate_ids: list[str] = []
+    review_reason_counts: Counter[str] = Counter()
+
+    for target in targets:
+        question_id = str(target.get("question_id", "") or "")
+        contract = target.get("source_contract") or {}
+        if contract.get("review_required"):
+            review_required_ids.append(question_id)
+        elif contract.get("review_state") == "review_clean_behavior_candidate":
+            behavior_candidate_ids.append(question_id)
+        review_reason_counts.update(contract.get("review_reasons") or [])
+
+    return {
+        "review_required_target_count": len(review_required_ids),
+        "review_clean_behavior_candidate_count": len(behavior_candidate_ids),
+        "review_required_question_ids": review_required_ids,
+        "review_clean_behavior_candidate_question_ids": behavior_candidate_ids,
+        "by_review_reason": dict(sorted(review_reason_counts.items())),
+    }
+
+
 def _oracle_insert_source_ranks(
     source_ranks: list[dict[str, Any]],
     ordered_original_ranks: list[int],
@@ -645,6 +774,21 @@ def build_output_chain_diagnostics(
         source_set = debug.get("challenger_metrics") or {}
         verdict = _diagnostic_verdict(category, top50, oracle, debug)
         source_ranks_within_cutoff = _source_ranks_within_cutoff(source_ranks, 50)
+        source_identity_diagnostics = _source_diagnostic_records_within_cutoff(
+            source_ranks,
+            50,
+        )
+        feature_matrix = _candidate_feature_matrix(
+            evaluation,
+            ordered_ranks,
+            oracle,
+            source_ranks,
+            answer_window,
+        )
+        source_contract = _source_contract_diagnostics(
+            source_identity_diagnostics,
+            feature_matrix,
+        )
 
         by_category[category] += 1
         by_verdict[verdict] += 1
@@ -677,17 +821,9 @@ def build_output_chain_diagnostics(
                     "rejected_reasons": dict(Counter(pressure.get("rejected_reasons") or [])),
                 },
                 "oracle": oracle,
-                "source_identity_diagnostics": _source_diagnostic_records_within_cutoff(
-                    source_ranks,
-                    50,
-                ),
-                "feature_matrix": _candidate_feature_matrix(
-                    evaluation,
-                    ordered_ranks,
-                    oracle,
-                    source_ranks,
-                    answer_window,
-                ),
+                "source_identity_diagnostics": source_identity_diagnostics,
+                "feature_matrix": feature_matrix,
+                "source_contract": source_contract,
                 "verdict": verdict,
             }
         )
@@ -699,6 +835,7 @@ def build_output_chain_diagnostics(
         "by_verdict": dict(sorted(by_verdict.items())),
         "oracle_hits_delta": oracle_hits_delta,
         "oracle_complete_delta": oracle_complete_delta,
+        "source_contract_summary": _source_contract_summary(targets),
         "targets": targets,
     }
 

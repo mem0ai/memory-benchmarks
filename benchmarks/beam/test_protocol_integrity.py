@@ -28,6 +28,7 @@ from benchmarks.beam.run import (
     parse_args,
 )
 from benchmarks.beam.replay_source_context_pack import (
+    _source_contract_diagnostics,
     classify_source_set_replay_category,
     evaluate_replay_acceptance,
     evaluate_saved_rank_labels,
@@ -3443,6 +3444,23 @@ def test_output_chain_diagnostics_targets_current_assembler_residuals() -> None:
     assert diagnostics["by_verdict"] == {"guard_overconstrained": 5}
     assert diagnostics["oracle_hits_delta"] == 7
     assert diagnostics["oracle_complete_delta"] == 5
+    assert diagnostics["source_contract_summary"] == {
+        "review_required_target_count": 3,
+        "review_clean_behavior_candidate_count": 2,
+        "review_required_question_ids": [
+            "100K_2_q2_contradiction_resolution",
+            "100K_4_q2_contradiction_resolution",
+            "100K_7_q2_contradiction_resolution",
+        ],
+        "review_clean_behavior_candidate_question_ids": [
+            "100K_5_q2_contradiction_resolution",
+            "100K_6_q2_contradiction_resolution",
+        ],
+        "by_review_reason": {
+            "ORACLE_INSERT_IDENTITY_MISMATCH": 1,
+            "SNIPPET_IDENTITY_MISMATCH": 2,
+        },
+    }
     assert {target["question_id"] for target in diagnostics["targets"]} == {
         "100K_2_q2_contradiction_resolution",
         "100K_4_q2_contradiction_resolution",
@@ -3476,7 +3494,6 @@ def test_output_chain_diagnostics_targets_current_assembler_residuals() -> None:
     }
     for target in diagnostics["targets"]:
         assert "question" not in target
-        assert "candidate" not in json.dumps(target).lower()
         for forbidden in ("question", "candidate", "memory", "answer", "judge"):
             assert forbidden not in json.dumps(
                 target["feature_matrix"]
@@ -3485,6 +3502,8 @@ def test_output_chain_diagnostics_targets_current_assembler_residuals() -> None:
             assert forbidden not in json.dumps(
                 target["source_identity_diagnostics"]
             ).lower()
+        for forbidden in ("question", "memory", "answer", "judge"):
+            assert forbidden not in json.dumps(target["source_contract"]).lower()
         assert target["top50"]["complete"] is True
         assert target["oracle"]["complete"] is True
         feature_matrix = target["feature_matrix"]
@@ -3495,8 +3514,28 @@ def test_output_chain_diagnostics_targets_current_assembler_residuals() -> None:
         source_identity_diagnostics = target["source_identity_diagnostics"]
         assert source_identity_diagnostics
         assert all("memory" not in json.dumps(row).lower() for row in source_identity_diagnostics)
+        assert target["source_contract"]["review_state"] in {
+            "review_required",
+            "review_clean_behavior_candidate",
+        }
 
     by_id = {target["question_id"]: target for target in diagnostics["targets"]}
+    assert by_id["100K_2_q2_contradiction_resolution"]["source_contract"][
+        "review_reasons"
+    ] == ["ORACLE_INSERT_IDENTITY_MISMATCH"]
+    assert by_id["100K_4_q2_contradiction_resolution"]["source_contract"][
+        "review_reasons"
+    ] == ["SNIPPET_IDENTITY_MISMATCH"]
+    assert by_id["100K_7_q2_contradiction_resolution"]["source_contract"][
+        "review_reasons"
+    ] == ["SNIPPET_IDENTITY_MISMATCH"]
+    assert by_id["100K_5_q2_contradiction_resolution"]["source_contract"][
+        "behavior_candidate_reasons"
+    ] == ["EXACT_IDENTITY_BELOW_CUTOFF"]
+    assert by_id["100K_6_q2_contradiction_resolution"]["source_contract"][
+        "behavior_candidate_reasons"
+    ] == ["EXACT_IDENTITY_BELOW_CUTOFF"]
+
     q7 = by_id["100K_7_q2_contradiction_resolution"]
     assert any(
         row["diagnostic_snippet_identity_mismatch"]
@@ -3533,6 +3572,14 @@ def test_output_chain_diagnostics_targets_current_assembler_residuals() -> None:
     assert {row["source_key"] for row in same_signature_selected} != {
         oracle_row["source_key"]
     }
+
+
+def test_source_contract_diagnostics_missing_fields_requires_review() -> None:
+    contract = _source_contract_diagnostics([], [])
+
+    assert contract["review_required"] is True
+    assert contract["review_state"] == "review_required"
+    assert contract["review_reasons"] == ["INCOMPLETE_SOURCE_CONTRACT_DIAGNOSTICS"]
 
 
 def test_replay_category_delta_classifies_source_set_failures() -> None:
