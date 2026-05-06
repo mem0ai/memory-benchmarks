@@ -231,7 +231,23 @@ class PithClient:
                     concept[key] = value
             aliases = msg.get("beam_source_aliases")
             if isinstance(aliases, list) and aliases:
-                concept["beam_source_aliases"] = PithClient._beam_dedupe_source_aliases(aliases)
+                deduped_aliases = PithClient._beam_dedupe_source_aliases(aliases)
+                concept["beam_source_aliases"] = deduped_aliases
+                concept["metadata"]["beam_source_aliases"] = deduped_aliases
+                alias_markers = [
+                    PithClient._beam_observed_marker(
+                        alias.get("beam_source_key"),
+                        alias.get("beam_source_turn_id"),
+                        alias.get("beam_source_role"),
+                    )
+                    for alias in deduped_aliases
+                ]
+                alias_marker_text = " ".join(marker for marker in alias_markers if marker)
+                if alias_marker_text:
+                    marker_prefix = " ".join(
+                        marker for marker in (source_marker, alias_marker_text) if marker
+                    )
+                    concept["evidence"][0] = f"{marker_prefix} {content[:200]}"
             if observation_date:
                 concept["original_date"] = observation_date
                 concept["metadata"]["benchmark_observation_date"] = observation_date
@@ -353,6 +369,12 @@ class PithClient:
         if "beam_source_role" not in identity and "beam_role" in identity:
             identity["beam_source_role"] = identity["beam_role"]
 
+        container_aliases: list[dict[str, Any]] = []
+        for container in containers:
+            aliases = container.get("beam_source_aliases")
+            if isinstance(aliases, list):
+                container_aliases.extend(alias for alias in aliases if isinstance(alias, dict))
+
         marker_identities: list[dict[str, str]] = []
         for text in PithClient._beam_marker_identity_surfaces(c):
             marker_identities.extend(PithClient._beam_marker_identities_from_text(text))
@@ -363,9 +385,23 @@ class PithClient:
 
         primary_key = str(identity.get("beam_source_key") or "").strip()
         primary_turn = str(identity.get("beam_source_turn_id") or "").strip()
+        aliases = PithClient._beam_dedupe_source_aliases(
+            [
+                *container_aliases,
+                *[
+                    alias
+                    for alias in marker_identities
+                    if (
+                        str(alias.get("beam_source_key") or "").strip(),
+                        str(alias.get("beam_source_turn_id") or "").strip(),
+                    )
+                    != (primary_key, primary_turn)
+                ],
+            ]
+        )
         aliases = [
             alias
-            for alias in marker_identities
+            for alias in aliases
             if (
                 str(alias.get("beam_source_key") or "").strip(),
                 str(alias.get("beam_source_turn_id") or "").strip(),

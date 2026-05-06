@@ -792,6 +792,24 @@ def test_source_extracted_concepts_preserves_duplicate_aliases() -> None:
             "beam_source_role": "user",
         }
     ]
+    assert concepts[0]["metadata"]["beam_source_aliases"] == [
+        {
+            "beam_source_key": "100K_10:180",
+            "beam_source_turn_id": "180",
+            "beam_source_role": "user",
+        }
+    ]
+    assert "[observed:100K_10:180 turn=180 role=user]" in concepts[0]["evidence"][0]
+    assert "[observed:100K_10:180 turn=180 role=user]" in concepts[0]["evidence"][0][:200]
+    assert PithClient._beam_direct_source_identity_from_concept(concepts[0])[
+        "beam_source_aliases"
+    ] == [
+        {
+            "beam_source_key": "100K_10:180",
+            "beam_source_turn_id": "180",
+            "beam_source_role": "user",
+        }
+    ]
 
 
 def _write_bridge_test_db(
@@ -936,6 +954,48 @@ def test_pith_search_preserves_nested_source_identity_metadata() -> None:
     assert result["results"][0]["beam_source_key"] == "100K_0:turn-9"
     assert result["results"][0]["beam_source_turn_id"] == "turn-9"
     assert result["results"][0]["beam_source_role"] == "assistant"
+
+
+def test_pith_search_preserves_nested_source_alias_metadata() -> None:
+    client = PithClient()
+
+    async def fake_search(_payload, _user_id):
+        return {
+            "activated_concepts": [
+                {
+                    "concept_id": "c1",
+                    "summary": "duplicate user source fact",
+                    "relevance_score": 0.9,
+                    "confidence": 0.85,
+                    "data": {
+                        "metadata": {
+                            "beam_source_key": "100K_10:174",
+                            "beam_source_turn_id": "174",
+                            "beam_source_role": "user",
+                            "beam_source_aliases": [
+                                {
+                                    "beam_source_key": "100K_10:180",
+                                    "beam_source_turn_id": "180",
+                                    "beam_source_role": "user",
+                                }
+                            ],
+                        }
+                    },
+                }
+            ]
+        }
+
+    client._conversation_search = fake_search  # type: ignore[method-assign]
+    result = asyncio.run(client.search("source?", "beam-user", top_k=5))
+
+    assert result["results"][0]["beam_source_key"] == "100K_10:174"
+    assert result["results"][0]["beam_source_aliases"] == [
+        {
+            "beam_source_key": "100K_10:180",
+            "beam_source_turn_id": "180",
+            "beam_source_role": "user",
+        }
+    ]
 
 
 def test_pith_search_surfaces_relevant_verbatim_fragments_in_candidate_memory() -> None:
@@ -3539,6 +3599,36 @@ def test_format_search_results_preserves_source_aliases_for_diagnostics() -> Non
 
     assert formatted[0]["beam_source_aliases"] == [
         {"beam_source_key": "100K_2:120", "beam_source_turn_id": "120"}
+    ]
+
+
+def test_format_search_results_lifts_metadata_source_aliases_for_diagnostics() -> None:
+    formatted, _debug = format_search_results(
+        [
+            {
+                "memory": "duplicate user source fact",
+                "score": 0.9,
+                "id": "conv-source",
+                "beam_source_key": "100K_10:174",
+                "metadata": {
+                    "beam_source_aliases": [
+                        {
+                            "beam_source_key": "100K_10:180",
+                            "beam_source_turn_id": "180",
+                            "beam_source_role": "user",
+                        }
+                    ]
+                },
+            }
+        ]
+    )
+
+    assert formatted[0]["beam_source_aliases"] == [
+        {
+            "beam_source_key": "100K_10:180",
+            "beam_source_turn_id": "180",
+            "beam_source_role": "user",
+        }
     ]
 
 

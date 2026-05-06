@@ -447,6 +447,30 @@ class Mem0Client:
 # ---------------------------------------------------------------------------
 
 
+def _dedupe_beam_source_aliases(aliases: list[dict[str, Any]]) -> list[dict[str, str]]:
+    deduped: list[dict[str, str]] = []
+    seen: set[tuple[str, str, str]] = set()
+    for alias in aliases:
+        if not isinstance(alias, dict):
+            continue
+        source_key = str(alias.get("beam_source_key") or alias.get("source_key") or "").strip()
+        turn_id = str(alias.get("beam_source_turn_id") or alias.get("source_turn_id") or "").strip()
+        role = str(alias.get("beam_source_role") or alias.get("source_role") or "").strip()
+        if not source_key:
+            continue
+        marker = (source_key, turn_id, role)
+        if marker in seen:
+            continue
+        seen.add(marker)
+        payload = {"beam_source_key": source_key}
+        if turn_id:
+            payload["beam_source_turn_id"] = turn_id
+        if role:
+            payload["beam_source_role"] = role
+        deduped.append(payload)
+    return deduped
+
+
 def format_search_results(search_results: list[dict]) -> tuple[list[dict], dict | None]:
     """Normalize search results into a clean format for benchmark output.
 
@@ -491,9 +515,15 @@ def format_search_results(search_results: list[dict]) -> tuple[list[dict], dict 
         ):
             if r.get(key) is not None and r.get(key) != "":
                 entry[key] = r[key]
-        if isinstance(r.get("beam_source_aliases"), list) and r["beam_source_aliases"]:
-            entry["beam_source_aliases"] = r["beam_source_aliases"]
         if isinstance(r.get("metadata"), dict):
             entry["metadata"] = r["metadata"]
+        alias_surfaces: list[dict[str, Any]] = []
+        if isinstance(r.get("beam_source_aliases"), list):
+            alias_surfaces.extend(r["beam_source_aliases"])
+        metadata = r.get("metadata")
+        if isinstance(metadata, dict) and isinstance(metadata.get("beam_source_aliases"), list):
+            alias_surfaces.extend(metadata["beam_source_aliases"])
+        if alias_surfaces:
+            entry["beam_source_aliases"] = _dedupe_beam_source_aliases(alias_surfaces)
         formatted.append(entry)
     return formatted, query_debug
