@@ -768,18 +768,22 @@ def _source_pressure_candidate_value(
     coverage: BeamCandidateCoverage | None,
     selected_identities: set[str],
     rank: int,
-) -> tuple[int, float, int, float, float]:
+) -> tuple[int, int, int, int, float]:
     identity = _source_identity_key(candidate)
     evidence_features = coverage.evidence_features if coverage else {}
     anchors = evidence_features.get("anchors", []) or []
-    source_like_score = float(evidence_features.get("source_like_score", 0.0) or 0.0)
+    required_slot_count = sum(
+        1
+        for slot_id in (coverage.slot_ids if coverage else [])
+        if not slot_id.endswith("_context")
+    )
     coverage_score = float((coverage.coverage_score if coverage else 0.0) or 0.0)
     return (
         int(bool(identity and identity not in selected_identities)),
-        source_like_score,
+        required_slot_count,
+        int(_source_marker_signal(candidate)),
         len(anchors),
         coverage_score,
-        max(0.0, 1.0 - (rank / max(1, MAX_SOURCE_PRESSURE_SCAN_CANDIDATES))),
     )
 
 
@@ -803,7 +807,7 @@ def _beam_late_source_pressure_candidates(
         for identity in (_source_identity_key(candidates[index]),)
         if identity
     }
-    ranked: list[tuple[tuple[int, float, int, float, float], int]] = []
+    ranked: list[tuple[tuple[int, int, int, int, float], int]] = []
     for index, candidate in enumerate(candidates[: max(1, scan_limit)]):
         if index in selected_indexes:
             continue
@@ -832,7 +836,16 @@ def _beam_late_source_pressure_candidates(
                 rank,
             )
         )
-    ranked.sort(key=lambda item: (-item[0][0], -item[0][1], -item[0][2], -item[0][3], item[1]))
+    ranked.sort(
+        key=lambda item: (
+            -item[0][0],
+            -item[0][1],
+            -item[0][2],
+            -item[0][3],
+            -item[0][4],
+            item[1],
+        )
+    )
     return [rank for _value, rank in ranked]
 
 
@@ -943,7 +956,23 @@ def _beam_source_pressure_swap_allowed(
         > before_metrics.get("anchor_hit_count", 0)
         and added_has_source_signal
     )
-    if not (identity_improved or marker_anchor_improved or anchor_hit_improved):
+    required_bundle_improved = (
+        bool(added_identity)
+        and after_metrics.get("required_relation_bundle_count", 0)
+        > before_metrics.get("required_relation_bundle_count", 0)
+        and after_metrics.get("covered_required_slots", 0)
+        >= before_metrics.get("covered_required_slots", 0)
+        and after_metrics.get("source_marker_count", 0)
+        >= before_metrics.get("source_marker_count", 0)
+        and after_metrics.get("displaced_high_confidence_count", 0)
+        <= before_metrics.get("displaced_high_confidence_count", 0)
+    )
+    if not (
+        identity_improved
+        or marker_anchor_improved
+        or anchor_hit_improved
+        or required_bundle_improved
+    ):
         return False, "source_pressure_not_improved"
 
     removed_index = int(removed_rank) - 1
@@ -961,6 +990,10 @@ def _beam_source_pressure_swap_allowed(
         return False, "high_confidence_displacement_without_identity_gain"
     if anchor_hit_improved and not (identity_improved or marker_anchor_improved):
         return True, "anchor_hit_count_improved"
+    if required_bundle_improved and not (
+        identity_improved or marker_anchor_improved or anchor_hit_improved
+    ):
+        return True, "required_relation_bundle_improved"
     return True, "source_pressure_improved"
 
 

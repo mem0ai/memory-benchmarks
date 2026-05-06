@@ -42,6 +42,9 @@ from benchmarks.beam.source_set_assembly import (
     MAX_SOURCE_PRESSURE_SCAN_CANDIDATES,
     MAX_SOURCE_PRESSURE_SWAP_ATTEMPTS,
     _challenger_beats_baseline,
+    _beam_late_source_pressure_candidates,
+    _beam_source_pressure_swap_allowed,
+    _source_pressure_candidate_value,
     assemble_beam_source_set_context,
     build_evidence_slots,
     build_beam_retrieval_plan,
@@ -2661,9 +2664,165 @@ def test_source_pressure_merge_respects_scan_and_swap_caps() -> None:
     assert MAX_SOURCE_PRESSURE_SWAP_ATTEMPTS == 8
 
 
+def test_source_pressure_candidates_prioritize_required_slots_before_source_like() -> None:
+    candidates = [
+        _source_pressure_candidate(0, "selected target [observed: now]", "100K_0:10"),
+        _source_pressure_candidate(1, "selected counter [observed: now]", "100K_0:20"),
+        _source_pressure_candidate(
+            2,
+            "generic context with many anchors but no required contradiction slot",
+            "100K_0:30",
+        ),
+        _source_pressure_candidate(
+            3,
+            "I completed Alpha but also failed Alpha later. [observed: now]",
+            "100K_0:40",
+        ),
+    ]
+    coverage_by_index = {
+        2: BeamCandidateCoverage(
+            2,
+            ("resolution_context",),
+            0.90,
+            {"source_like_score": 0.95, "anchors": ["alpha", "later"]},
+        ),
+        3: BeamCandidateCoverage(
+            3,
+            ("target_claim", "counterclaim"),
+            0.70,
+            {"source_like_score": 0.55, "anchors": []},
+        ),
+    }
+
+    pressure = _beam_late_source_pressure_candidates(
+        candidates,
+        coverage_by_index,
+        [1, 2],
+    )
+
+    assert pressure[:2] == [4, 3]
+
+
+def test_source_pressure_candidates_prioritize_source_marker_before_anchors() -> None:
+    candidates = [
+        _source_pressure_candidate(0, "selected target [observed: now]", "100K_0:10"),
+        _source_pressure_candidate(1, "selected counter [observed: now]", "100K_0:20"),
+        _source_pressure_candidate(
+            2,
+            "assistant-only context with more anchors but no source marker",
+            "100K_0:30",
+        ),
+        _source_pressure_candidate(
+            3,
+            "user source context with fewer anchors [observed: now]",
+            "100K_0:40",
+        ),
+    ]
+    coverage_by_index = {
+        2: BeamCandidateCoverage(
+            2,
+            ("resolution_context",),
+            0.90,
+            {"source_like_score": 0.60, "anchors": ["a", "b", "c"]},
+        ),
+        3: BeamCandidateCoverage(
+            3,
+            ("resolution_context",),
+            0.40,
+            {"source_like_score": 0.55, "anchors": ["a"]},
+        ),
+    }
+
+    pressure = _beam_late_source_pressure_candidates(
+        candidates,
+        coverage_by_index,
+        [1, 2],
+    )
+
+    assert pressure[:2] == [4, 3]
+
+
+def test_source_pressure_swap_accepts_required_relation_bundle_improvement() -> None:
+    candidates = [
+        _source_pressure_candidate(0, "selected target [observed: now]", "100K_0:10"),
+        _source_pressure_candidate(1, "selected counter [observed: now]", "100K_0:20"),
+        _source_pressure_candidate(
+            2,
+            "I completed Alpha but failed Alpha later. [observed: now]",
+            "100K_0:40",
+        ),
+    ]
+    before = {
+        "covered_required_slots": 2,
+        "required_relation_bundle_count": 3,
+        "source_group_count": 1,
+        "source_identity_count": 2,
+        "source_marker_count": 2,
+        "anchor_hit_count": 5,
+        "displaced_high_confidence_count": 0,
+    }
+    after = {
+        **before,
+        "required_relation_bundle_count": 6,
+    }
+
+    accepted, reason = _beam_source_pressure_swap_allowed(
+        before,
+        after,
+        candidates,
+        [1, 2],
+        removed_rank=2,
+        added_rank=3,
+    )
+
+    assert accepted is True
+    assert reason == "required_relation_bundle_improved"
+
+
+def test_source_pressure_swap_rejects_bundle_improvement_with_marker_regression() -> None:
+    candidates = [
+        _source_pressure_candidate(0, "selected target [observed: now]", "100K_0:10"),
+        _source_pressure_candidate(1, "selected counter [observed: now]", "100K_0:20"),
+        _source_pressure_candidate(
+            2,
+            "source text without an observed marker",
+            "100K_0:40",
+        ),
+    ]
+    before = {
+        "covered_required_slots": 2,
+        "required_relation_bundle_count": 3,
+        "source_group_count": 1,
+        "source_identity_count": 2,
+        "source_marker_count": 2,
+        "anchor_hit_count": 5,
+        "displaced_high_confidence_count": 0,
+    }
+    after = {
+        **before,
+        "required_relation_bundle_count": 6,
+        "source_marker_count": 1,
+    }
+
+    accepted, reason = _beam_source_pressure_swap_allowed(
+        before,
+        after,
+        candidates,
+        [1, 2],
+        removed_rank=2,
+        added_rank=3,
+    )
+
+    assert accepted is False
+    assert reason == "source_pressure_not_improved"
+
+
 def test_source_pressure_merge_runtime_sources_exclude_gold_fields() -> None:
     sources = "\n".join(
         [
+            inspect.getsource(_source_pressure_candidate_value),
+            inspect.getsource(_beam_late_source_pressure_candidates),
+            inspect.getsource(_beam_source_pressure_swap_allowed),
             inspect.getsource(merge_beam_late_source_pressure),
             inspect.getsource(PithClient.search),
         ]
@@ -3436,25 +3595,24 @@ def test_output_chain_diagnostics_targets_current_assembler_residuals() -> None:
     assert diagnosed["summary"] == base["summary"]
     assert diagnosed["source_set_category_delta"] == base["source_set_category_delta"]
     diagnostics = diagnosed["output_chain_diagnostics"]
-    assert diagnostics["target_count"] == 5
+    assert diagnostics["target_count"] == 4
     assert diagnostics["by_category"] == {
-        "ASSEMBLER_DROPPED_ALL_AVAILABLE_SOURCES": 2,
+        "ASSEMBLER_DROPPED_ALL_AVAILABLE_SOURCES": 1,
         "ASSEMBLER_SELECTED_PARTIAL_SOURCE_SET": 3,
     }
-    assert diagnostics["by_verdict"] == {"guard_overconstrained": 5}
-    assert diagnostics["oracle_hits_delta"] == 7
-    assert diagnostics["oracle_complete_delta"] == 5
+    assert diagnostics["by_verdict"] == {"guard_overconstrained": 4}
+    assert diagnostics["oracle_hits_delta"] == 5
+    assert diagnostics["oracle_complete_delta"] == 4
     assert diagnostics["source_contract_summary"] == {
         "review_required_target_count": 3,
-        "review_clean_behavior_candidate_count": 2,
+        "review_clean_behavior_candidate_count": 1,
         "review_required_question_ids": [
             "100K_2_q2_contradiction_resolution",
             "100K_4_q2_contradiction_resolution",
             "100K_7_q2_contradiction_resolution",
         ],
         "review_clean_behavior_candidate_question_ids": [
-            "100K_5_q2_contradiction_resolution",
-            "100K_6_q2_contradiction_resolution",
+            "100K_14_q3_contradiction_resolution",
         ],
         "by_review_reason": {
             "ORACLE_INSERT_IDENTITY_MISMATCH": 1,
@@ -3464,9 +3622,8 @@ def test_output_chain_diagnostics_targets_current_assembler_residuals() -> None:
     assert {target["question_id"] for target in diagnostics["targets"]} == {
         "100K_2_q2_contradiction_resolution",
         "100K_4_q2_contradiction_resolution",
-        "100K_5_q2_contradiction_resolution",
-        "100K_6_q2_contradiction_resolution",
         "100K_7_q2_contradiction_resolution",
+        "100K_14_q3_contradiction_resolution",
     }
     allowed_feature_keys = {
         "rank",
@@ -3529,10 +3686,7 @@ def test_output_chain_diagnostics_targets_current_assembler_residuals() -> None:
     assert by_id["100K_7_q2_contradiction_resolution"]["source_contract"][
         "review_reasons"
     ] == ["SNIPPET_IDENTITY_MISMATCH"]
-    assert by_id["100K_5_q2_contradiction_resolution"]["source_contract"][
-        "behavior_candidate_reasons"
-    ] == ["EXACT_IDENTITY_BELOW_CUTOFF"]
-    assert by_id["100K_6_q2_contradiction_resolution"]["source_contract"][
+    assert by_id["100K_14_q3_contradiction_resolution"]["source_contract"][
         "behavior_candidate_reasons"
     ] == ["EXACT_IDENTITY_BELOW_CUTOFF"]
 
@@ -3552,26 +3706,8 @@ def test_output_chain_diagnostics_targets_current_assembler_residuals() -> None:
 
     q4 = by_id["100K_4_q2_contradiction_resolution"]
     oracle_row = next(row for row in q4["feature_matrix"] if row["rank"] == 47)
-    same_signature_selected = [
-        row
-        for row in q4["feature_matrix"]
-        if row["rank"] in {23, 24}
-        and row["role"] == oracle_row["role"]
-        and row["source_marker"] == oracle_row["source_marker"]
-        and row["slot_ids"] == oracle_row["slot_ids"]
-        and row["relation_markers"] == oracle_row["relation_markers"]
-        and row["source_like_score"] == oracle_row["source_like_score"]
-        and row["anchor_count"] == oracle_row["anchor_count"]
-    ]
-    assert same_signature_selected
     assert oracle_row["diagnostic_matches_expected_identity"] is True
-    assert all(
-        row["diagnostic_matches_expected_identity"] is False
-        for row in same_signature_selected
-    )
-    assert {row["source_key"] for row in same_signature_selected} != {
-        oracle_row["source_key"]
-    }
+    assert oracle_row["diagnostic_matches_expected_snippet"] is False
 
 
 def test_source_contract_diagnostics_missing_fields_requires_review() -> None:
