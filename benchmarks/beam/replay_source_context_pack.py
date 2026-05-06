@@ -7,6 +7,7 @@ It is intentionally separate from the online Pith adapter path.
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 import json
 from pathlib import Path
 from typing import Any
@@ -28,6 +29,10 @@ SOURCE_SET_REPLAY_FOCUS_CATEGORIES = (
     "JUDGE_OR_WINDOW_INCOMPLETE",
 )
 SOURCE_SET_REPLAY_CATEGORIES = ("PASS_COMPLETE",) + SOURCE_SET_REPLAY_FOCUS_CATEGORIES
+OUTPUT_CHAIN_TARGET_CATEGORIES = {
+    "ASSEMBLER_DROPPED_ALL_AVAILABLE_SOURCES",
+    "ASSEMBLER_SELECTED_PARTIAL_SOURCE_SET",
+}
 
 
 def _empty_cutoff(total: int) -> dict[str, Any]:
@@ -310,6 +315,180 @@ def classify_source_set_replay_category(
     return "JUDGE_OR_WINDOW_INCOMPLETE"
 
 
+def _compact_cutoff(evaluation: dict[str, Any], cutoff_name: str) -> dict[str, Any]:
+    cutoff = (
+        ((evaluation.get("source_diagnostics") or {}).get("cutoffs") or {}).get(cutoff_name)
+        or {}
+    )
+    return {
+        "hits": int(cutoff.get("source_hits", 0) or 0),
+        "total": int(cutoff.get("source_total", 0) or 0),
+        "complete": bool(cutoff.get("complete")),
+    }
+
+
+def _source_ranks_within_cutoff(
+    source_ranks: list[dict[str, Any]],
+    cutoff: int,
+) -> list[int]:
+    ranks: list[int] = []
+    for source in source_ranks:
+        rank = source.get("rank")
+        if rank is None:
+            continue
+        try:
+            rank_int = int(rank)
+        except (TypeError, ValueError):
+            continue
+        if 1 <= rank_int <= cutoff:
+            ranks.append(rank_int)
+    return sorted(set(ranks))
+
+
+def _oracle_insert_source_ranks(
+    source_ranks: list[dict[str, Any]],
+    ordered_original_ranks: list[int],
+    answer_window: int,
+    *,
+    cutoff: int = 50,
+) -> dict[str, Any]:
+    """Diagnostic-only saved-label insertion ceiling for top-cutoff source ranks."""
+    source_rank_values = _source_ranks_within_cutoff(source_ranks, cutoff)
+    selected = [int(rank) for rank in ordered_original_ranks[:answer_window]]
+    inserted: list[int] = []
+    source_rank_set = set(source_rank_values)
+
+    for rank in source_rank_values:
+        if rank in selected:
+            continue
+        for selected_index in range(len(selected) - 1, -1, -1):
+            if selected[selected_index] not in source_rank_set:
+                selected[selected_index] = rank
+                inserted.append(rank)
+                break
+
+    selected_set = set(selected)
+    full_order = selected + [
+        int(rank)
+        for rank in ordered_original_ranks
+        if int(rank) not in selected_set
+    ]
+    labels = evaluate_saved_rank_labels(source_ranks, full_order, answer_window)
+    return {
+        "hits": labels["source_hits"],
+        "total": labels["source_total"],
+        "complete": labels["complete"],
+        "inserted_ranks": sorted(inserted),
+        "top_ranks": selected,
+    }
+
+
+def _diagnostic_verdict(
+    category: str,
+    top50: dict[str, Any],
+    oracle: dict[str, Any],
+    debug: dict[str, Any],
+) -> str:
+    if not top50.get("complete"):
+        return "base_recall_not_fixable"
+    if category not in OUTPUT_CHAIN_TARGET_CATEGORIES:
+        return "base_recall_not_fixable"
+    if not debug.get("answer_window_challenger") or not debug.get("source_pressure_merge"):
+        return "runtime_signal_missing"
+    if oracle.get("complete"):
+        return "guard_overconstrained"
+    return "runtime_signal_missing"
+
+
+def build_output_chain_diagnostics(
+    replay_result: dict[str, Any],
+    evaluations: list[dict[str, Any]],
+    answer_window: int,
+) -> dict[str, Any]:
+    """Build compact replay-only diagnostics for BEAM source-window residuals."""
+    eval_by_id = {
+        evaluation.get("question_id"): evaluation
+        for evaluation in evaluations
+        if evaluation.get("question_id") is not None
+    }
+    targets: list[dict[str, Any]] = []
+    by_category: Counter[str] = Counter()
+    by_verdict: Counter[str] = Counter()
+    oracle_hits_delta = 0
+    oracle_complete_delta = 0
+
+    for row in replay_result.get("questions", []):
+        evaluation = eval_by_id.get(row.get("question_id"), {})
+        category = classify_source_set_replay_category(row, evaluation)
+        if category not in OUTPUT_CHAIN_TARGET_CATEGORIES:
+            continue
+        debug = row.get("debug") or {}
+        source_ranks = list(
+            ((evaluation.get("source_diagnostics") or {}).get("source_ranks") or [])
+        )
+        ordered_ranks = [
+            int(rank)
+            for rank in (debug.get("ordered_original_ranks") or [])
+            if isinstance(rank, int) or str(rank).isdigit()
+        ]
+        oracle = _oracle_insert_source_ranks(
+            source_ranks,
+            ordered_ranks,
+            answer_window,
+        )
+        current = row.get("after") or {}
+        top50 = _compact_cutoff(evaluation, "top_50")
+        challenger = debug.get("answer_window_challenger") or {}
+        pressure = debug.get("source_pressure_merge") or {}
+        source_set = debug.get("challenger_metrics") or {}
+        verdict = _diagnostic_verdict(category, top50, oracle, debug)
+
+        by_category[category] += 1
+        by_verdict[verdict] += 1
+        oracle_hits_delta += int(oracle["hits"]) - int(current.get("source_hits", 0) or 0)
+        oracle_complete_delta += int(bool(oracle["complete"])) - int(
+            bool(current.get("complete"))
+        )
+        targets.append(
+            {
+                "question_id": row.get("question_id"),
+                "category": category,
+                "current": {
+                    "hits": int(current.get("source_hits", 0) or 0),
+                    "total": int(current.get("source_total", 0) or 0),
+                    "complete": bool(current.get("complete")),
+                },
+                "top50": top50,
+                "source_ranks": _source_ranks_within_cutoff(source_ranks, 50),
+                "source_set": {
+                    "decision": source_set.get("decision"),
+                    "top_ranks": debug.get("compiled_top_ranks", [])[:answer_window],
+                },
+                "challenger": {
+                    "decision": challenger.get("decision"),
+                    "reason": challenger.get("reason"),
+                },
+                "pressure": {
+                    "decision": pressure.get("decision"),
+                    "accepted_swaps": int(pressure.get("accepted_swaps", 0) or 0),
+                    "rejected_reasons": dict(Counter(pressure.get("rejected_reasons") or [])),
+                },
+                "oracle": oracle,
+                "verdict": verdict,
+            }
+        )
+
+    return {
+        "enabled": True,
+        "target_count": len(targets),
+        "by_category": dict(sorted(by_category.items())),
+        "by_verdict": dict(sorted(by_verdict.items())),
+        "oracle_hits_delta": oracle_hits_delta,
+        "oracle_complete_delta": oracle_complete_delta,
+        "targets": targets,
+    }
+
+
 def summarize_replay_category_deltas(
     replay_result: dict[str, Any],
     evaluations: list[dict[str, Any]] | None = None,
@@ -358,6 +537,7 @@ def replay_file(
     answer_window: int,
     use_source_set_assembly: bool = False,
     use_source_pressure_merge: bool = True,
+    emit_output_chain_diagnostics: bool = False,
 ) -> dict[str, Any]:
     data = json.loads(path.read_text())
     evaluations = data.get("evaluations") or []
@@ -391,6 +571,12 @@ def replay_file(
         result,
         evaluations,
     )
+    if emit_output_chain_diagnostics:
+        result["output_chain_diagnostics"] = build_output_chain_diagnostics(
+            result,
+            evaluations,
+            answer_window,
+        )
     return result
 
 
@@ -450,12 +636,14 @@ def main() -> None:
     parser.add_argument("--no-complete-regression", action="store_true")
     parser.add_argument("--require-predict-only", action="store_true")
     parser.add_argument("--fail-on-fallback", action="store_true")
+    parser.add_argument("--emit-output-chain-diagnostics", action="store_true")
     args = parser.parse_args()
     result = replay_file(
         args.input,
         args.answer_window,
         use_source_set_assembly=args.source_set_assembly,
         use_source_pressure_merge=not args.disable_beam_source_pressure_merge,
+        emit_output_chain_diagnostics=args.emit_output_chain_diagnostics,
     )
     result["acceptance"] = evaluate_replay_acceptance(
         result,

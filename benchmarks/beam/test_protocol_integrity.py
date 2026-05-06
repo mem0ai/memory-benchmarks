@@ -3414,6 +3414,49 @@ def test_source_set_replay_acceptance_floor() -> None:
     assert "ASSEMBLER_SELECTED_PARTIAL_SOURCE_SET" in categories
 
 
+def test_output_chain_diagnostics_targets_current_assembler_residuals() -> None:
+    artifact = Path(
+        "/Users/pith/Documents/New project/test-outputs/"
+        "bench114_replay_preflight_fresh_20260505_180244Z/"
+        "results/beam_results_20260505_123747_predict_only_candidates.json"
+    )
+    if not artifact.exists():
+        pytest.skip("local BENCH-114 fresh replay artifact not present")
+
+    base = replay_file(artifact, answer_window=10, use_source_set_assembly=True)
+    diagnosed = replay_file(
+        artifact,
+        answer_window=10,
+        use_source_set_assembly=True,
+        emit_output_chain_diagnostics=True,
+    )
+
+    assert "output_chain_diagnostics" not in base
+    assert diagnosed["summary"] == base["summary"]
+    assert diagnosed["source_set_category_delta"] == base["source_set_category_delta"]
+    diagnostics = diagnosed["output_chain_diagnostics"]
+    assert diagnostics["target_count"] == 5
+    assert diagnostics["by_category"] == {
+        "ASSEMBLER_DROPPED_ALL_AVAILABLE_SOURCES": 2,
+        "ASSEMBLER_SELECTED_PARTIAL_SOURCE_SET": 3,
+    }
+    assert diagnostics["by_verdict"] == {"guard_overconstrained": 5}
+    assert diagnostics["oracle_hits_delta"] == 7
+    assert diagnostics["oracle_complete_delta"] == 5
+    assert {target["question_id"] for target in diagnostics["targets"]} == {
+        "100K_2_q2_contradiction_resolution",
+        "100K_4_q2_contradiction_resolution",
+        "100K_5_q2_contradiction_resolution",
+        "100K_6_q2_contradiction_resolution",
+        "100K_7_q2_contradiction_resolution",
+    }
+    for target in diagnostics["targets"]:
+        assert "question" not in target
+        assert "candidate" not in json.dumps(target).lower()
+        assert target["top50"]["complete"] is True
+        assert target["oracle"]["complete"] is True
+
+
 def test_replay_category_delta_classifies_source_set_failures() -> None:
     replay_result = {
         "questions": [
