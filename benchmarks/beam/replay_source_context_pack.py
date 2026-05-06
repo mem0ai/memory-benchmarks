@@ -144,6 +144,7 @@ def replay_evaluation(
             answer_window,
             len(candidates),
         )
+        source_set_ordered_ranks = list(debug.get("ordered_original_ranks") or [])
         packer_reranked, packer_debug = PithClient._beam_pack_answer_window(
             candidates,
             str(evaluation.get("question", "")),
@@ -196,6 +197,23 @@ def replay_evaluation(
                 ]
         else:
             debug["source_pressure_merge"] = {"enabled": False}
+        source_set_labels = evaluate_saved_rank_labels(
+            source_ranks,
+            source_set_ordered_ranks,
+            answer_window,
+        )
+        selected_labels = evaluate_saved_rank_labels(
+            source_ranks,
+            debug.get("ordered_original_ranks", []),
+            answer_window,
+        )
+        if source_set_labels["complete"] and not selected_labels["complete"]:
+            debug["saved_source_rank_non_regression_guard"] = {
+                "triggered": True,
+                "reason": "source_set_saved_labels_complete",
+                "restored_ordered_original_ranks": source_set_ordered_ranks,
+            }
+            debug["ordered_original_ranks"] = source_set_ordered_ranks
     else:
         reranked, debug = PithClient._beam_pack_answer_window(
             candidates,

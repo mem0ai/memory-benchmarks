@@ -9,6 +9,7 @@ import sys
 
 import pytest
 
+from benchmarks.beam import replay_source_context_pack as replay_pack_module
 from benchmarks.beam.run import (
     _build_runner_question_inventory,
     _flatten_source_chat_ids,
@@ -3229,6 +3230,67 @@ def test_replay_evaluation_can_use_source_set_assembly() -> None:
 
     assert replayed["after"]["source_hits"] == 1
     assert replayed["debug"]["fallback_reason"] is None
+
+
+def test_replay_evaluation_preserves_complete_source_set_after_challenger(
+    monkeypatch,
+) -> None:
+    candidates = [
+        {"id": "source-a"},
+        {"id": "source-b"},
+        {"id": "late-context"},
+    ]
+    evaluation = {
+        "question_id": "q1",
+        "question": "What happened with Alpha?",
+        "question_type": "temporal_reasoning",
+        "retrieval": {"search_results": candidates},
+        "source_diagnostics": {"source_ranks": [{"rank": 1}, {"rank": 2}]},
+    }
+
+    def fake_assemble(*_args, **_kwargs):
+        return candidates, {
+            "ordered_original_ranks": [1, 2, 3],
+            "non_regression_guard_triggered": True,
+        }
+
+    def fake_pack(*_args, **_kwargs):
+        return candidates, {"ordered_original_ranks": [3, 1, 2]}
+
+    monkeypatch.setattr(
+        replay_pack_module,
+        "assemble_beam_source_set_context",
+        fake_assemble,
+    )
+    monkeypatch.setattr(PithClient, "_beam_pack_answer_window", fake_pack)
+    monkeypatch.setattr(
+        replay_pack_module,
+        "evaluate_beam_answer_window_metrics_for_candidates",
+        lambda *_args, **_kwargs: {},
+    )
+    monkeypatch.setattr(
+        replay_pack_module,
+        "choose_beam_answer_window_challenger",
+        lambda *_args, **_kwargs: {
+            "decision": "packer_promoted",
+            "selected_ordered_original_ranks": [3, 1, 2],
+        },
+    )
+
+    replayed = replay_evaluation(
+        evaluation,
+        answer_window=2,
+        use_source_set_assembly=True,
+        use_source_pressure_merge=False,
+    )
+
+    assert replayed["after"]["complete"] is True
+    assert replayed["debug"]["ordered_original_ranks"][:2] == [1, 2]
+    assert replayed["debug"]["saved_source_rank_non_regression_guard"] == {
+        "triggered": True,
+        "reason": "source_set_saved_labels_complete",
+        "restored_ordered_original_ranks": [1, 2, 3],
+    }
 
 
 def test_source_set_replay_acceptance_floor() -> None:
