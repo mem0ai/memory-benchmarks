@@ -2451,6 +2451,101 @@ def test_source_pressure_merge_promotes_late_identity_without_slot_regression() 
     assert debug["used_gold"] is False
 
 
+def test_source_pressure_merge_promotes_late_anchor_source_signal() -> None:
+    candidates = [
+        _source_pressure_candidate(
+            0,
+            "I completed the Project Beacon rollout and it passed on 2024-01-01. [observed: now]",
+            "100K_0:10",
+            0.92,
+        ),
+        _source_pressure_candidate(
+            1,
+            "I failed the Project Beacon rollout check on 2024-01-02. [observed: now]",
+            "100K_0:20",
+            0.91,
+        ),
+        _source_pressure_candidate(
+            2,
+            "I completed an unrelated follow-up on 2024-01-03.",
+            "100K_0:30",
+            0.20,
+        ),
+        _source_pressure_candidate(
+            3,
+            "Project Beacon rollout pass fail evidence with direct Alpha HTTP source detail.",
+            "100K_0:40",
+            0.60,
+        ),
+    ]
+
+    merged = merge_beam_late_source_pressure(
+        candidates,
+        "Did Project Beacon pass or fail with Alpha HTTP evidence?",
+        "contradiction_resolution",
+        [1, 2, 3, 4],
+        answer_window=3,
+    )
+
+    debug = merged["debug"]
+    assert debug["decision"] == "source_pressure_merged"
+    assert debug["accepted_swap_details"] == [
+        {
+            "removed_rank": 3,
+            "added_rank": 4,
+            "reason": "anchor_hit_count_improved",
+        }
+    ]
+    assert merged["selected_ordered_original_ranks"][:3] == [1, 2, 4]
+    assert debug["after_metrics"]["anchor_hit_count"] > debug["before_metrics"][
+        "anchor_hit_count"
+    ]
+    assert debug["after_metrics"]["source_identity_count"] >= debug["before_metrics"][
+        "source_identity_count"
+    ]
+    assert debug["after_metrics"]["source_marker_count"] >= debug["before_metrics"][
+        "source_marker_count"
+    ]
+
+
+def test_source_pressure_merge_rejects_late_anchor_without_source_signal() -> None:
+    candidates = [
+        _source_pressure_candidate(
+            0,
+            "I completed the Project Beacon rollout and it passed on 2024-01-01. [observed: now]",
+            "100K_0:10",
+            0.92,
+        ),
+        _source_pressure_candidate(
+            1,
+            "I failed the Project Beacon rollout check on 2024-01-02. [observed: now]",
+            "100K_0:20",
+            0.91,
+        ),
+        _source_pressure_candidate(2, "generic filler", "", 0.20),
+        _source_pressure_candidate(
+            3,
+            "Project Beacon rollout pass fail evidence with direct Alpha HTTP detail.",
+            "",
+            0.60,
+        ),
+    ]
+
+    merged = merge_beam_late_source_pressure(
+        candidates,
+        "Did Project Beacon pass or fail with Alpha HTTP evidence?",
+        "contradiction_resolution",
+        [1, 2, 3, 4],
+        answer_window=3,
+    )
+
+    debug = merged["debug"]
+    assert debug["decision"] == "source_pressure_preserved"
+    assert debug["accepted_swaps"] == 0
+    assert "source_pressure_not_improved" in debug["rejected_reasons"]
+    assert merged["selected_ordered_original_ranks"][:3] == [1, 2, 3]
+
+
 def test_source_pressure_merge_rejects_required_slot_regression() -> None:
     candidates = [
         _source_pressure_candidate(

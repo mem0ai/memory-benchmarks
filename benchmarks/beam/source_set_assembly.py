@@ -930,7 +930,20 @@ def _beam_source_pressure_swap_allowed(
         and after_metrics.get("anchor_hit_count", 0)
         > before_metrics.get("anchor_hit_count", 0)
     )
-    if not (identity_improved or marker_anchor_improved):
+    added_has_source_signal = bool(added_identity) or (
+        0 <= added_index < len(candidates)
+        and _source_marker_signal(candidates[added_index])
+    )
+    anchor_hit_improved = (
+        after_metrics.get("source_identity_count", 0)
+        >= before_metrics.get("source_identity_count", 0)
+        and after_metrics.get("source_marker_count", 0)
+        >= before_metrics.get("source_marker_count", 0)
+        and after_metrics.get("anchor_hit_count", 0)
+        > before_metrics.get("anchor_hit_count", 0)
+        and added_has_source_signal
+    )
+    if not (identity_improved or marker_anchor_improved or anchor_hit_improved):
         return False, "source_pressure_not_improved"
 
     removed_index = int(removed_rank) - 1
@@ -938,14 +951,16 @@ def _beam_source_pressure_swap_allowed(
         0 <= removed_index < len(candidates)
         and float(candidates[removed_index].get("score", 0.0) or 0.0) >= 0.7
     )
-    if removed_high_confidence and not identity_improved:
+    if removed_high_confidence and not (identity_improved or anchor_hit_improved):
         return False, "high_confidence_displacement_without_identity_gain"
     if (
         after_metrics["displaced_high_confidence_count"]
         > before_metrics["displaced_high_confidence_count"]
-        and not identity_improved
+        and not (identity_improved or anchor_hit_improved)
     ):
         return False, "high_confidence_displacement_without_identity_gain"
+    if anchor_hit_improved and not (identity_improved or marker_anchor_improved):
+        return True, "anchor_hit_count_improved"
     return True, "source_pressure_improved"
 
 
