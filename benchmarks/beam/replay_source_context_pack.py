@@ -731,6 +731,209 @@ def _candidate_feature_matrix(
     return rows
 
 
+def _source_rank_values(source_ranks: list[dict[str, Any]]) -> list[int]:
+    ranks: list[int] = []
+    for source in source_ranks:
+        rank = _optional_int(source.get("rank"))
+        if rank is not None:
+            ranks.append(rank)
+    return sorted(set(ranks))
+
+
+def _boundary_target_type(
+    evaluation: dict[str, Any],
+    boundary_ranks: list[int],
+    deeper_ranks: list[int],
+) -> str:
+    if not boundary_ranks:
+        return ""
+    top10 = _compact_cutoff(evaluation, "top_10")
+    if top10.get("complete"):
+        return ""
+    top20 = _compact_cutoff(evaluation, "top_20")
+    if top20.get("complete") and not deeper_ranks:
+        return "primary_boundary"
+    return "mixed_boundary_regression"
+
+
+def _ordered_ranks_for_boundary_diagnostics(
+    replay_row: dict[str, Any],
+    evaluation: dict[str, Any],
+    answer_window: int,
+) -> list[int]:
+    debug = replay_row.get("debug") if isinstance(replay_row, dict) else {}
+    ordered = [
+        int(rank)
+        for rank in ((debug or {}).get("ordered_original_ranks") or [])
+        if isinstance(rank, int) or str(rank).isdigit()
+    ]
+    if ordered:
+        return ordered
+    candidates, _source_ranks, _surface = replay_candidate_surface(evaluation)
+    return list(range(1, min(len(candidates), answer_window) + 1))
+
+
+def _pairwise_boundary_discriminator(
+    feature_matrix: list[dict[str, Any]],
+    boundary_ranks: list[int],
+) -> list[dict[str, Any]]:
+    boundary_rows = [
+        row for row in feature_matrix if int(row.get("rank", 0) or 0) in set(boundary_ranks)
+    ]
+    selected_rows = [row for row in feature_matrix if row.get("selected_current")]
+    pairs: list[dict[str, Any]] = []
+    for boundary in boundary_rows:
+        for selected in selected_rows:
+            boundary_slots = [
+                slot
+                for slot in boundary.get("slot_ids", [])
+                if not str(slot).endswith("_context")
+            ]
+            selected_slots = [
+                slot
+                for slot in selected.get("slot_ids", [])
+                if not str(slot).endswith("_context")
+            ]
+            boundary_group = str(boundary.get("source_group", "") or "")
+            selected_group = str(selected.get("source_group", "") or "")
+            pairs.append(
+                {
+                    "boundary_rank": int(boundary.get("rank", 0) or 0),
+                    "selected_rank": int(selected.get("rank", 0) or 0),
+                    "boundary_source_group": boundary_group,
+                    "selected_source_group": selected_group,
+                    "source_group_matches": bool(
+                        boundary_group and selected_group and boundary_group == selected_group
+                    ),
+                    "boundary_has_source_identity": bool(
+                        boundary.get("has_source_identity")
+                    ),
+                    "selected_has_source_identity": bool(
+                        selected.get("has_source_identity")
+                    ),
+                    "boundary_source_marker": bool(boundary.get("source_marker")),
+                    "selected_source_marker": bool(selected.get("source_marker")),
+                    "boundary_required_slot_count": len(boundary_slots),
+                    "selected_required_slot_count": len(selected_slots),
+                    "boundary_anchor_count": int(boundary.get("anchor_count", 0) or 0),
+                    "selected_anchor_count": int(selected.get("anchor_count", 0) or 0),
+                    "boundary_source_like_score": float(
+                        boundary.get("source_like_score", 0.0) or 0.0
+                    ),
+                    "selected_source_like_score": float(
+                        selected.get("source_like_score", 0.0) or 0.0
+                    ),
+                    "boundary_score": float(boundary.get("score", 0.0) or 0.0),
+                    "selected_score": float(selected.get("score", 0.0) or 0.0),
+                    "selected_high_confidence": float(
+                        selected.get("score", 0.0) or 0.0
+                    )
+                    >= 0.7,
+                    "boundary_relation_markers": list(
+                        boundary.get("relation_markers", []) or []
+                    ),
+                    "selected_relation_markers": list(
+                        selected.get("relation_markers", []) or []
+                    ),
+                }
+            )
+    return pairs
+
+
+def _boundary_discriminator_verdict(
+    target_type: str,
+    pairwise_discriminator: list[dict[str, Any]],
+) -> str:
+    if target_type == "mixed_boundary_regression":
+        return "mixed_requires_deep_recovery"
+    if pairwise_discriminator:
+        return "boundary_diagnostic_positive"
+    return "boundary_signal_missing"
+
+
+def _build_boundary_discriminator_diagnostics(
+    replay_result: dict[str, Any],
+    evaluations: list[dict[str, Any]],
+    answer_window: int,
+) -> dict[str, Any]:
+    replay_rows_by_id = {
+        row.get("question_id"): row
+        for row in replay_result.get("questions", [])
+        if row.get("question_id") is not None
+    }
+    targets: list[dict[str, Any]] = []
+    by_target_type: Counter[str] = Counter()
+    by_verdict: Counter[str] = Counter()
+
+    for evaluation in evaluations:
+        question_id = evaluation.get("question_id")
+        source_ranks = list(
+            ((evaluation.get("source_diagnostics") or {}).get("source_ranks") or [])
+        )
+        rank_values = _source_rank_values(source_ranks)
+        boundary_ranks = [rank for rank in rank_values if 11 <= rank <= 20]
+        deeper_ranks = [rank for rank in rank_values if rank > 20]
+        target_type = _boundary_target_type(evaluation, boundary_ranks, deeper_ranks)
+        if not target_type:
+            continue
+
+        ordered_ranks = _ordered_ranks_for_boundary_diagnostics(
+            replay_rows_by_id.get(question_id, {}),
+            evaluation,
+            answer_window,
+        )
+        feature_matrix = _candidate_feature_matrix(
+            evaluation,
+            ordered_ranks,
+            {
+                "inserted_ranks": boundary_ranks,
+                "top_ranks": boundary_ranks + deeper_ranks,
+            },
+            source_ranks,
+            answer_window,
+        )
+        pairwise_discriminator = _pairwise_boundary_discriminator(
+            feature_matrix,
+            boundary_ranks,
+        )
+        verdict = _boundary_discriminator_verdict(
+            target_type,
+            pairwise_discriminator,
+        )
+        by_target_type[target_type] += 1
+        by_verdict[verdict] += 1
+        targets.append(
+            {
+                "question_id": question_id,
+                "target_type": target_type,
+                "current": _compact_cutoff(evaluation, "top_10"),
+                "top20": _compact_cutoff(evaluation, "top_20"),
+                "top50": _compact_cutoff(evaluation, "top_50"),
+                "all": _compact_cutoff(evaluation, "all"),
+                "boundary_source_ranks": boundary_ranks,
+                "deeper_source_ranks": deeper_ranks,
+                "feature_matrix": feature_matrix,
+                "pairwise_discriminator": pairwise_discriminator,
+                "verdict": verdict,
+            }
+        )
+
+    targets.sort(key=lambda row: str(row.get("question_id", "")))
+    return {
+        "enabled": True,
+        "target_count": len(targets),
+        "primary_boundary_count": by_target_type.get("primary_boundary", 0),
+        "mixed_boundary_regression_count": by_target_type.get(
+            "mixed_boundary_regression",
+            0,
+        ),
+        "by_target_type": dict(sorted(by_target_type.items())),
+        "by_verdict": dict(sorted(by_verdict.items())),
+        "target_question_ids": [str(target.get("question_id", "")) for target in targets],
+        "targets": targets,
+    }
+
+
 def build_output_chain_diagnostics(
     replay_result: dict[str, Any],
     evaluations: list[dict[str, Any]],
@@ -837,6 +1040,11 @@ def build_output_chain_diagnostics(
         "oracle_complete_delta": oracle_complete_delta,
         "source_contract_summary": _source_contract_summary(targets),
         "targets": targets,
+        "boundary_discriminator_diagnostics": _build_boundary_discriminator_diagnostics(
+            replay_result,
+            evaluations,
+            answer_window,
+        ),
     }
 
 

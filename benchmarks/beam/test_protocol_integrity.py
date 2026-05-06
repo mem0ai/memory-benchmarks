@@ -3761,6 +3761,107 @@ def test_output_chain_diagnostics_targets_current_assembler_residuals() -> None:
     assert oracle_row["diagnostic_matches_expected_snippet"] is False
 
 
+def test_boundary_discriminator_diagnostics_targets_bench128_rows() -> None:
+    artifact = Path(
+        "/Users/pith/Documents/New project/test-outputs/"
+        "bench127_source_pressure_cap_fresh_replay_5dd327e_20260506_201650Z/"
+        "results/beam_results_20260506_144848_predict_only_candidates.json"
+    )
+    if not artifact.exists():
+        pytest.skip("local BENCH-127 fresh replay artifact not present")
+
+    base = replay_file(artifact, answer_window=10, use_source_set_assembly=True)
+    diagnosed = replay_file(
+        artifact,
+        answer_window=10,
+        use_source_set_assembly=True,
+        emit_output_chain_diagnostics=True,
+    )
+
+    assert "output_chain_diagnostics" not in base
+    assert diagnosed["summary"] == base["summary"]
+    assert diagnosed["source_set_category_delta"] == base["source_set_category_delta"]
+
+    diagnostics = diagnosed["output_chain_diagnostics"][
+        "boundary_discriminator_diagnostics"
+    ]
+    assert diagnostics["target_count"] == 5
+    assert diagnostics["primary_boundary_count"] == 3
+    assert diagnostics["mixed_boundary_regression_count"] == 2
+    assert diagnostics["by_target_type"] == {
+        "mixed_boundary_regression": 2,
+        "primary_boundary": 3,
+    }
+    assert diagnostics["by_verdict"] == {
+        "boundary_diagnostic_positive": 3,
+        "mixed_requires_deep_recovery": 2,
+    }
+    assert set(diagnostics["target_question_ids"]) == {
+        "100K_2_q2_contradiction_resolution",
+        "100K_5_q3_contradiction_resolution",
+        "100K_8_q2_contradiction_resolution",
+        "100K_18_q2_contradiction_resolution",
+        "100K_18_q3_contradiction_resolution",
+    }
+
+    by_id = {target["question_id"]: target for target in diagnostics["targets"]}
+    assert by_id["100K_8_q2_contradiction_resolution"]["target_type"] == (
+        "primary_boundary"
+    )
+    assert by_id["100K_5_q3_contradiction_resolution"]["boundary_source_ranks"] == [12]
+    assert by_id["100K_18_q3_contradiction_resolution"]["boundary_source_ranks"] == [13]
+    assert by_id["100K_2_q2_contradiction_resolution"]["deeper_source_ranks"] == [35]
+    assert by_id["100K_18_q2_contradiction_resolution"]["deeper_source_ranks"] == [61]
+
+    pair_keys = {
+        "boundary_rank",
+        "selected_rank",
+        "boundary_source_group",
+        "selected_source_group",
+        "source_group_matches",
+        "boundary_has_source_identity",
+        "selected_has_source_identity",
+        "boundary_source_marker",
+        "selected_source_marker",
+        "boundary_required_slot_count",
+        "selected_required_slot_count",
+        "boundary_anchor_count",
+        "selected_anchor_count",
+        "boundary_source_like_score",
+        "selected_source_like_score",
+        "boundary_score",
+        "selected_score",
+        "selected_high_confidence",
+        "boundary_relation_markers",
+        "selected_relation_markers",
+    }
+    for target in diagnostics["targets"]:
+        assert target["current"]["complete"] is False
+        assert target["boundary_source_ranks"]
+        feature_matrix = target["feature_matrix"]
+        pairwise = target["pairwise_discriminator"]
+        assert any(row["selected_current"] for row in feature_matrix)
+        assert any(
+            row["rank"] in target["boundary_source_ranks"]
+            for row in feature_matrix
+        )
+        assert all(set(pair) <= pair_keys for pair in pairwise)
+        assert all(
+            forbidden not in json.dumps(feature_matrix).lower()
+            for forbidden in ("question", "candidate", "memory", "answer", "judge")
+        )
+        assert all(
+            forbidden not in json.dumps(pairwise).lower()
+            for forbidden in ("question", "candidate", "memory", "answer", "judge")
+        )
+        if target["target_type"] == "primary_boundary":
+            assert target["verdict"] == "boundary_diagnostic_positive"
+            assert pairwise
+            assert any(pair["selected_source_marker"] for pair in pairwise)
+        else:
+            assert target["verdict"] == "mixed_requires_deep_recovery"
+
+
 def test_source_contract_diagnostics_missing_fields_requires_review() -> None:
     contract = _source_contract_diagnostics([], [])
 
