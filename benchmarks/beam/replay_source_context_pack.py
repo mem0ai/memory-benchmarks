@@ -15,9 +15,17 @@ from typing import Any
 from benchmarks.common.pith_client import PithClient
 from benchmarks.beam.source_set_assembly import (
     assemble_beam_source_set_context,
+    build_beam_retrieval_plan,
+    build_evidence_slots,
     choose_beam_answer_window_challenger,
+    compute_all_candidate_coverage,
     evaluate_beam_answer_window_metrics_for_candidates,
+    extract_evidence_atoms,
+    extract_query_anchors,
     merge_beam_late_source_pressure,
+    _source_group_key,
+    _source_identity_key,
+    _source_marker_signal,
 )
 
 SOURCE_SET_REPLAY_FOCUS_CATEGORIES = (
@@ -400,6 +408,64 @@ def _diagnostic_verdict(
     return "runtime_signal_missing"
 
 
+def _candidate_feature_matrix(
+    evaluation: dict[str, Any],
+    selected_ranks: list[int],
+    oracle: dict[str, Any],
+    source_ranks_within_cutoff: list[int],
+    answer_window: int,
+) -> list[dict[str, Any]]:
+    """Build replay-only serving-visible candidate features for RCA targets."""
+    candidates, _source_ranks, _surface = replay_candidate_surface(evaluation)
+    plan = build_beam_retrieval_plan(
+        str(evaluation.get("question", "")),
+        str(evaluation.get("question_type", "unknown")),
+        answer_window,
+    )
+    slots = build_evidence_slots(plan, extract_query_anchors(str(evaluation.get("question", ""))))
+    atoms = extract_evidence_atoms(candidates, str(evaluation.get("question", "")))
+    coverage_by_index = {
+        item.candidate_index: item
+        for item in compute_all_candidate_coverage(atoms, slots)
+        if item.candidate_index < len(candidates)
+    }
+    selected_top = {int(rank) for rank in selected_ranks[:answer_window]}
+    oracle_inserted = {int(rank) for rank in oracle.get("inserted_ranks", [])}
+    feature_ranks = sorted(
+        {
+            *selected_top,
+            *{int(rank) for rank in oracle.get("top_ranks", [])[:answer_window]},
+            *{int(rank) for rank in source_ranks_within_cutoff},
+        }
+    )
+    rows: list[dict[str, Any]] = []
+    for rank in feature_ranks:
+        index = rank - 1
+        if index < 0 or index >= len(candidates):
+            continue
+        candidate = candidates[index]
+        coverage = coverage_by_index.get(index)
+        evidence_features = coverage.evidence_features if coverage else {}
+        rows.append(
+            {
+                "rank": rank,
+                "selected_current": rank in selected_top,
+                "oracle_inserted": rank in oracle_inserted,
+                "role": str(candidate.get("beam_source_role", "") or ""),
+                "has_source_identity": bool(_source_identity_key(candidate)),
+                "source_group": _source_group_key(candidate),
+                "source_marker": _source_marker_signal(candidate),
+                "coverage_score": float((coverage.coverage_score if coverage else 0.0) or 0.0),
+                "slot_ids": list(coverage.slot_ids if coverage else ()),
+                "source_like_score": float(evidence_features.get("source_like_score", 0.0) or 0.0),
+                "anchor_count": len(evidence_features.get("anchors", []) or []),
+                "relation_markers": list(evidence_features.get("relation_markers", []) or []),
+                "score": float(candidate.get("score", 0.0) or 0.0),
+            }
+        )
+    return rows
+
+
 def build_output_chain_diagnostics(
     replay_result: dict[str, Any],
     evaluations: list[dict[str, Any]],
@@ -442,6 +508,7 @@ def build_output_chain_diagnostics(
         pressure = debug.get("source_pressure_merge") or {}
         source_set = debug.get("challenger_metrics") or {}
         verdict = _diagnostic_verdict(category, top50, oracle, debug)
+        source_ranks_within_cutoff = _source_ranks_within_cutoff(source_ranks, 50)
 
         by_category[category] += 1
         by_verdict[verdict] += 1
@@ -459,7 +526,7 @@ def build_output_chain_diagnostics(
                     "complete": bool(current.get("complete")),
                 },
                 "top50": top50,
-                "source_ranks": _source_ranks_within_cutoff(source_ranks, 50),
+                "source_ranks": source_ranks_within_cutoff,
                 "source_set": {
                     "decision": source_set.get("decision"),
                     "top_ranks": debug.get("compiled_top_ranks", [])[:answer_window],
@@ -474,6 +541,13 @@ def build_output_chain_diagnostics(
                     "rejected_reasons": dict(Counter(pressure.get("rejected_reasons") or [])),
                 },
                 "oracle": oracle,
+                "feature_matrix": _candidate_feature_matrix(
+                    evaluation,
+                    ordered_ranks,
+                    oracle,
+                    source_ranks_within_cutoff,
+                    answer_window,
+                ),
                 "verdict": verdict,
             }
         )

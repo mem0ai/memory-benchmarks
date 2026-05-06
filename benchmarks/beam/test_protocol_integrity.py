@@ -3450,11 +3450,35 @@ def test_output_chain_diagnostics_targets_current_assembler_residuals() -> None:
         "100K_6_q2_contradiction_resolution",
         "100K_7_q2_contradiction_resolution",
     }
+    allowed_feature_keys = {
+        "rank",
+        "selected_current",
+        "oracle_inserted",
+        "role",
+        "has_source_identity",
+        "source_group",
+        "source_marker",
+        "coverage_score",
+        "slot_ids",
+        "source_like_score",
+        "anchor_count",
+        "relation_markers",
+        "score",
+    }
     for target in diagnostics["targets"]:
         assert "question" not in target
         assert "candidate" not in json.dumps(target).lower()
+        for forbidden in ("question", "candidate", "memory", "answer", "judge"):
+            assert forbidden not in json.dumps(
+                target["feature_matrix"]
+            ).lower()
         assert target["top50"]["complete"] is True
         assert target["oracle"]["complete"] is True
+        feature_matrix = target["feature_matrix"]
+        assert feature_matrix
+        assert any(row["selected_current"] for row in feature_matrix)
+        assert any(row["oracle_inserted"] for row in feature_matrix)
+        assert all(set(row) <= allowed_feature_keys for row in feature_matrix)
 
 
 def test_replay_category_delta_classifies_source_set_failures() -> None:
