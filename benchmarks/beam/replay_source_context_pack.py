@@ -353,6 +353,105 @@ def _source_ranks_within_cutoff(
     return sorted(set(ranks))
 
 
+def _optional_int(value: Any) -> int | None:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _diagnostic_identity_payload(identity: Any) -> dict[str, Any]:
+    if not isinstance(identity, dict):
+        return {}
+    payload: dict[str, Any] = {}
+    for key in (
+        "beam_source_key",
+        "source_key",
+        "beam_source_turn_id",
+        "source_turn_id",
+        "beam_source_role",
+        "source_role",
+    ):
+        value = identity.get(key)
+        if value is not None and value != "":
+            payload[key] = str(value)
+    aliases = identity.get("beam_source_aliases")
+    if isinstance(aliases, list):
+        cleaned_aliases = [
+            cleaned
+            for alias in aliases
+            if (cleaned := _diagnostic_identity_payload(alias))
+        ]
+        if cleaned_aliases:
+            payload["beam_source_aliases"] = cleaned_aliases
+    return payload
+
+
+def _diagnostic_source_record(source: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "source_key": str(source.get("source_key", "") or ""),
+        "source_id": str(source.get("source_id", "") or ""),
+        "ref_index": source.get("ref_index"),
+        "state": str(source.get("state", "") or ""),
+        "rank": _optional_int(source.get("rank")),
+        "identity_rank": _optional_int(source.get("identity_rank")),
+        "snippet_rank": _optional_int(source.get("snippet_rank")),
+        "snippet_identity": _diagnostic_identity_payload(source.get("snippet_identity")),
+        "in_answer_cutoff": bool(source.get("in_answer_cutoff")),
+        "source_hit_mode": str(source.get("source_hit_mode", "") or ""),
+    }
+
+
+def _rank_in_cutoff(source: dict[str, Any], cutoff: int) -> bool:
+    return any(
+        rank is not None and 1 <= rank <= cutoff
+        for rank in (
+            _optional_int(source.get("rank")),
+            _optional_int(source.get("identity_rank")),
+            _optional_int(source.get("snippet_rank")),
+        )
+    )
+
+
+def _source_diagnostic_records_within_cutoff(
+    source_ranks: list[dict[str, Any]],
+    cutoff: int,
+) -> list[dict[str, Any]]:
+    return [
+        _diagnostic_source_record(source)
+        for source in source_ranks
+        if _rank_in_cutoff(source, cutoff)
+    ]
+
+
+def _source_diagnostics_by_rank(
+    source_ranks: list[dict[str, Any]],
+) -> dict[int, dict[str, Any]]:
+    by_rank: dict[int, dict[str, Any]] = {}
+    for source in source_ranks:
+        record = _diagnostic_source_record(source)
+        for key in ("rank", "identity_rank", "snippet_rank"):
+            rank = _optional_int(source.get(key))
+            if rank is not None and rank not in by_rank:
+                by_rank[rank] = record
+    return by_rank
+
+
+def _identity_matches_source(record: dict[str, Any], identity: dict[str, Any]) -> bool:
+    source_key = str(record.get("source_key", "") or "")
+    source_id = str(record.get("source_id", "") or "")
+    candidate_key = str(
+        identity.get("beam_source_key") or identity.get("source_key") or ""
+    )
+    candidate_id = str(
+        identity.get("beam_source_turn_id") or identity.get("source_turn_id") or ""
+    )
+    return bool(
+        (source_key and candidate_key == source_key)
+        or (source_id and candidate_id == source_id)
+    )
+
+
 def _oracle_insert_source_ranks(
     source_ranks: list[dict[str, Any]],
     ordered_original_ranks: list[int],
@@ -412,7 +511,7 @@ def _candidate_feature_matrix(
     evaluation: dict[str, Any],
     selected_ranks: list[int],
     oracle: dict[str, Any],
-    source_ranks_within_cutoff: list[int],
+    source_ranks: list[dict[str, Any]],
     answer_window: int,
 ) -> list[dict[str, Any]]:
     """Build replay-only serving-visible candidate features for RCA targets."""
@@ -431,6 +530,8 @@ def _candidate_feature_matrix(
     }
     selected_top = {int(rank) for rank in selected_ranks[:answer_window]}
     oracle_inserted = {int(rank) for rank in oracle.get("inserted_ranks", [])}
+    source_ranks_within_cutoff = _source_ranks_within_cutoff(source_ranks, 50)
+    diagnostics_by_rank = _source_diagnostics_by_rank(source_ranks)
     feature_ranks = sorted(
         {
             *selected_top,
@@ -446,12 +547,40 @@ def _candidate_feature_matrix(
         candidate = candidates[index]
         coverage = coverage_by_index.get(index)
         evidence_features = coverage.evidence_features if coverage else {}
+        source_record = diagnostics_by_rank.get(rank, {})
+        candidate_identity = _diagnostic_identity_payload(candidate)
+        snippet_identity = source_record.get("snippet_identity") or {}
+        matches_expected_identity = bool(
+            source_record
+            and _optional_int(source_record.get("identity_rank")) == rank
+            and _identity_matches_source(source_record, candidate_identity)
+        )
+        matches_expected_snippet = bool(
+            source_record and _optional_int(source_record.get("snippet_rank")) == rank
+        )
+        snippet_identity_mismatch = bool(
+            matches_expected_snippet
+            and snippet_identity
+            and not _identity_matches_source(source_record, snippet_identity)
+        )
         rows.append(
             {
                 "rank": rank,
                 "selected_current": rank in selected_top,
                 "oracle_inserted": rank in oracle_inserted,
                 "role": str(candidate.get("beam_source_role", "") or ""),
+                "source_key": str(
+                    candidate.get("beam_source_key")
+                    or candidate.get("source_key")
+                    or ""
+                ),
+                "source_turn_id": str(
+                    candidate.get("beam_source_turn_id")
+                    or candidate.get("source_turn_id")
+                    or ""
+                ),
+                "source_turn_index": _optional_int(candidate.get("beam_source_turn_index")),
+                "source_batch_idx": _optional_int(candidate.get("beam_source_batch_idx")),
                 "has_source_identity": bool(_source_identity_key(candidate)),
                 "source_group": _source_group_key(candidate),
                 "source_marker": _source_marker_signal(candidate),
@@ -461,6 +590,13 @@ def _candidate_feature_matrix(
                 "anchor_count": len(evidence_features.get("anchors", []) or []),
                 "relation_markers": list(evidence_features.get("relation_markers", []) or []),
                 "score": float(candidate.get("score", 0.0) or 0.0),
+                "diagnostic_source_hit_mode": str(
+                    source_record.get("source_hit_mode", "") or ""
+                ),
+                "diagnostic_source_ref_index": source_record.get("ref_index"),
+                "diagnostic_matches_expected_identity": matches_expected_identity,
+                "diagnostic_matches_expected_snippet": matches_expected_snippet,
+                "diagnostic_snippet_identity_mismatch": snippet_identity_mismatch,
             }
         )
     return rows
@@ -541,11 +677,15 @@ def build_output_chain_diagnostics(
                     "rejected_reasons": dict(Counter(pressure.get("rejected_reasons") or [])),
                 },
                 "oracle": oracle,
+                "source_identity_diagnostics": _source_diagnostic_records_within_cutoff(
+                    source_ranks,
+                    50,
+                ),
                 "feature_matrix": _candidate_feature_matrix(
                     evaluation,
                     ordered_ranks,
                     oracle,
-                    source_ranks_within_cutoff,
+                    source_ranks,
                     answer_window,
                 ),
                 "verdict": verdict,

@@ -3455,6 +3455,10 @@ def test_output_chain_diagnostics_targets_current_assembler_residuals() -> None:
         "selected_current",
         "oracle_inserted",
         "role",
+        "source_key",
+        "source_turn_id",
+        "source_turn_index",
+        "source_batch_idx",
         "has_source_identity",
         "source_group",
         "source_marker",
@@ -3464,6 +3468,11 @@ def test_output_chain_diagnostics_targets_current_assembler_residuals() -> None:
         "anchor_count",
         "relation_markers",
         "score",
+        "diagnostic_source_hit_mode",
+        "diagnostic_source_ref_index",
+        "diagnostic_matches_expected_identity",
+        "diagnostic_matches_expected_snippet",
+        "diagnostic_snippet_identity_mismatch",
     }
     for target in diagnostics["targets"]:
         assert "question" not in target
@@ -3472,6 +3481,10 @@ def test_output_chain_diagnostics_targets_current_assembler_residuals() -> None:
             assert forbidden not in json.dumps(
                 target["feature_matrix"]
             ).lower()
+        for forbidden in ("question", "candidate", "memory", "judge"):
+            assert forbidden not in json.dumps(
+                target["source_identity_diagnostics"]
+            ).lower()
         assert target["top50"]["complete"] is True
         assert target["oracle"]["complete"] is True
         feature_matrix = target["feature_matrix"]
@@ -3479,6 +3492,47 @@ def test_output_chain_diagnostics_targets_current_assembler_residuals() -> None:
         assert any(row["selected_current"] for row in feature_matrix)
         assert any(row["oracle_inserted"] for row in feature_matrix)
         assert all(set(row) <= allowed_feature_keys for row in feature_matrix)
+        source_identity_diagnostics = target["source_identity_diagnostics"]
+        assert source_identity_diagnostics
+        assert all("memory" not in json.dumps(row).lower() for row in source_identity_diagnostics)
+
+    by_id = {target["question_id"]: target for target in diagnostics["targets"]}
+    q7 = by_id["100K_7_q2_contradiction_resolution"]
+    assert any(
+        row["diagnostic_snippet_identity_mismatch"]
+        and row["source_key"] == "100K_7:19"
+        for row in q7["feature_matrix"]
+    )
+    assert any(
+        record["source_key"] == "100K_7:18"
+        and record["identity_rank"] == 35
+        and record["snippet_rank"] == 3
+        and record["snippet_identity"]["beam_source_key"] == "100K_7:19"
+        for record in q7["source_identity_diagnostics"]
+    )
+
+    q4 = by_id["100K_4_q2_contradiction_resolution"]
+    oracle_row = next(row for row in q4["feature_matrix"] if row["rank"] == 47)
+    same_signature_selected = [
+        row
+        for row in q4["feature_matrix"]
+        if row["rank"] in {23, 24}
+        and row["role"] == oracle_row["role"]
+        and row["source_marker"] == oracle_row["source_marker"]
+        and row["slot_ids"] == oracle_row["slot_ids"]
+        and row["relation_markers"] == oracle_row["relation_markers"]
+        and row["source_like_score"] == oracle_row["source_like_score"]
+        and row["anchor_count"] == oracle_row["anchor_count"]
+    ]
+    assert same_signature_selected
+    assert oracle_row["diagnostic_matches_expected_identity"] is True
+    assert all(
+        row["diagnostic_matches_expected_identity"] is False
+        for row in same_signature_selected
+    )
+    assert {row["source_key"] for row in same_signature_selected} != {
+        oracle_row["source_key"]
+    }
 
 
 def test_replay_category_delta_classifies_source_set_failures() -> None:
