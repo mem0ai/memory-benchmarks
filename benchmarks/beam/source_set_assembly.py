@@ -15,6 +15,7 @@ from typing import Any
 MAX_GROUPING_CANDIDATES = 80
 MAX_SOURCE_PRESSURE_SCAN_CANDIDATES = 80
 MAX_SOURCE_PRESSURE_SWAP_ATTEMPTS = 8
+MAX_SOURCE_PRESSURE_ATTEMPTS_PER_CANDIDATE = 4
 SOURCE_SET_P95_TARGET_MS = 75.0
 BASELINE_PASSTHRU_REASON = "COMPILER_PASSTHRU_BASELINE_COVERS_REQUIRED_SLOTS"
 
@@ -1007,6 +1008,7 @@ def merge_beam_late_source_pressure(
     *,
     scan_limit: int = MAX_SOURCE_PRESSURE_SCAN_CANDIDATES,
     swap_attempt_limit: int = MAX_SOURCE_PRESSURE_SWAP_ATTEMPTS,
+    candidate_attempt_limit: int = MAX_SOURCE_PRESSURE_ATTEMPTS_PER_CANDIDATE,
 ) -> dict[str, Any]:
     """Apply bounded, slot-preserving late source-pressure swaps."""
     selected = [
@@ -1056,6 +1058,7 @@ def merge_beam_late_source_pressure(
     rejected_reasons: list[str] = []
     accepted_swaps: list[dict[str, Any]] = []
     attempted_swaps = 0
+    candidate_attempt_cap = max(0, int(candidate_attempt_limit))
 
     for candidate_rank in pressure_candidates[: max(0, swap_attempt_limit)]:
         if attempted_swaps >= swap_attempt_limit:
@@ -1067,10 +1070,15 @@ def merge_beam_late_source_pressure(
             answer_window,
         )
         accepted_this_candidate = False
+        candidate_attempts = 0
         for removed_rank in replacement_ranks:
-            if attempted_swaps >= swap_attempt_limit:
+            if (
+                attempted_swaps >= swap_attempt_limit
+                or candidate_attempts >= candidate_attempt_cap
+            ):
                 break
             attempted_swaps += 1
+            candidate_attempts += 1
             proposed = _beam_replace_rank(selected, removed_rank, candidate_rank)
             after_metrics = metrics_for(proposed)
             accepted, reason = _beam_source_pressure_swap_allowed(
@@ -1117,6 +1125,7 @@ def merge_beam_late_source_pressure(
             "decision": decision,
             "scan_limit": scan_limit,
             "swap_attempt_limit": swap_attempt_limit,
+            "candidate_attempt_limit": candidate_attempt_cap,
             "candidate_count": len(pressure_candidates),
             "attempted_swaps": attempted_swaps,
             "accepted_swaps": len(accepted_swaps),

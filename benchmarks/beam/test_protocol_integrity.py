@@ -39,6 +39,7 @@ from benchmarks.beam.replay_source_context_pack import (
 )
 from benchmarks.beam.source_set_assembly import (
     BeamCandidateCoverage,
+    MAX_SOURCE_PRESSURE_ATTEMPTS_PER_CANDIDATE,
     MAX_SOURCE_PRESSURE_SCAN_CANDIDATES,
     MAX_SOURCE_PRESSURE_SWAP_ATTEMPTS,
     _challenger_beats_baseline,
@@ -2658,10 +2659,70 @@ def test_source_pressure_merge_respects_scan_and_swap_caps() -> None:
     debug = merged["debug"]
     assert debug["scan_limit"] == 5
     assert debug["swap_attempt_limit"] == 2
+    assert debug["candidate_attempt_limit"] == MAX_SOURCE_PRESSURE_ATTEMPTS_PER_CANDIDATE
     assert debug["candidate_count"] <= 2
     assert debug["attempted_swaps"] <= 2
     assert MAX_SOURCE_PRESSURE_SCAN_CANDIDATES == 80
     assert MAX_SOURCE_PRESSURE_SWAP_ATTEMPTS == 8
+    assert MAX_SOURCE_PRESSURE_ATTEMPTS_PER_CANDIDATE == 4
+
+
+def test_source_pressure_merge_candidate_cap_keeps_second_candidate_reachable() -> None:
+    artifact = Path(
+        "/Users/pith/Documents/New project/test-outputs/"
+        "bench114_replay_preflight_fresh_20260505_180244Z/"
+        "results/beam_results_20260505_123747_predict_only_candidates.json"
+    )
+    if not artifact.exists():
+        pytest.skip("local BENCH-114 fresh replay artifact not present")
+
+    replayed = replay_file(
+        artifact,
+        answer_window=10,
+        use_source_set_assembly=True,
+    )
+    by_id = {row["question_id"]: row for row in replayed["questions"]}
+
+    q14 = by_id["100K_14_q3_contradiction_resolution"]
+    assert q14["after"] == {
+        "source_hits": 2,
+        "source_total": 2,
+        "complete": True,
+        "partial": False,
+    }
+    assert q14["debug"]["source_pressure_merge"]["accepted_swap_details"] == [
+        {
+            "removed_rank": 10,
+            "added_rank": 21,
+            "reason": "anchor_hit_count_improved",
+        }
+    ]
+    assert q14["debug"]["source_pressure_merge"]["candidate_attempt_limit"] == 4
+
+    q9 = by_id["100K_9_q2_contradiction_resolution"]
+    assert q9["after"] == {
+        "source_hits": 3,
+        "source_total": 3,
+        "complete": True,
+        "partial": False,
+    }
+    assert q9["debug"]["source_pressure_merge"]["accepted_swap_details"] == [
+        {
+            "removed_rank": 3,
+            "added_rank": 29,
+            "reason": "anchor_hit_count_improved",
+        },
+        {
+            "removed_rank": 10,
+            "added_rank": 51,
+            "reason": "anchor_hit_count_improved",
+        },
+    ]
+    assert by_id["100K_5_q2_contradiction_resolution"]["after"]["complete"] is True
+    assert by_id["100K_6_q2_contradiction_resolution"]["after"]["complete"] is True
+    assert replayed["fallback_count"] == 0
+    assert replayed["summary"]["after"]["hits"] == 69
+    assert replayed["summary"]["after"]["complete_questions"] == 26
 
 
 def test_source_pressure_candidates_prioritize_required_slots_before_source_like() -> None:
@@ -3595,25 +3656,23 @@ def test_output_chain_diagnostics_targets_current_assembler_residuals() -> None:
     assert diagnosed["summary"] == base["summary"]
     assert diagnosed["source_set_category_delta"] == base["source_set_category_delta"]
     diagnostics = diagnosed["output_chain_diagnostics"]
-    assert diagnostics["target_count"] == 4
+    assert diagnostics["target_count"] == 3
     assert diagnostics["by_category"] == {
         "ASSEMBLER_DROPPED_ALL_AVAILABLE_SOURCES": 1,
-        "ASSEMBLER_SELECTED_PARTIAL_SOURCE_SET": 3,
+        "ASSEMBLER_SELECTED_PARTIAL_SOURCE_SET": 2,
     }
-    assert diagnostics["by_verdict"] == {"guard_overconstrained": 4}
-    assert diagnostics["oracle_hits_delta"] == 5
-    assert diagnostics["oracle_complete_delta"] == 4
+    assert diagnostics["by_verdict"] == {"guard_overconstrained": 3}
+    assert diagnostics["oracle_hits_delta"] == 4
+    assert diagnostics["oracle_complete_delta"] == 3
     assert diagnostics["source_contract_summary"] == {
         "review_required_target_count": 3,
-        "review_clean_behavior_candidate_count": 1,
+        "review_clean_behavior_candidate_count": 0,
         "review_required_question_ids": [
             "100K_2_q2_contradiction_resolution",
             "100K_4_q2_contradiction_resolution",
             "100K_7_q2_contradiction_resolution",
         ],
-        "review_clean_behavior_candidate_question_ids": [
-            "100K_14_q3_contradiction_resolution",
-        ],
+        "review_clean_behavior_candidate_question_ids": [],
         "by_review_reason": {
             "ORACLE_INSERT_IDENTITY_MISMATCH": 1,
             "SNIPPET_IDENTITY_MISMATCH": 2,
@@ -3623,7 +3682,6 @@ def test_output_chain_diagnostics_targets_current_assembler_residuals() -> None:
         "100K_2_q2_contradiction_resolution",
         "100K_4_q2_contradiction_resolution",
         "100K_7_q2_contradiction_resolution",
-        "100K_14_q3_contradiction_resolution",
     }
     allowed_feature_keys = {
         "rank",
@@ -3671,10 +3729,7 @@ def test_output_chain_diagnostics_targets_current_assembler_residuals() -> None:
         source_identity_diagnostics = target["source_identity_diagnostics"]
         assert source_identity_diagnostics
         assert all("memory" not in json.dumps(row).lower() for row in source_identity_diagnostics)
-        assert target["source_contract"]["review_state"] in {
-            "review_required",
-            "review_clean_behavior_candidate",
-        }
+        assert target["source_contract"]["review_state"] == "review_required"
 
     by_id = {target["question_id"]: target for target in diagnostics["targets"]}
     assert by_id["100K_2_q2_contradiction_resolution"]["source_contract"][
@@ -3686,10 +3741,6 @@ def test_output_chain_diagnostics_targets_current_assembler_residuals() -> None:
     assert by_id["100K_7_q2_contradiction_resolution"]["source_contract"][
         "review_reasons"
     ] == ["SNIPPET_IDENTITY_MISMATCH"]
-    assert by_id["100K_14_q3_contradiction_resolution"]["source_contract"][
-        "behavior_candidate_reasons"
-    ] == ["EXACT_IDENTITY_BELOW_CUTOFF"]
-
     q7 = by_id["100K_7_q2_contradiction_resolution"]
     assert any(
         row["diagnostic_snippet_identity_mismatch"]
