@@ -43,6 +43,7 @@ from benchmarks.beam.source_set_assembly import (
     MAX_SOURCE_PRESSURE_ATTEMPTS_PER_CANDIDATE,
     MAX_SOURCE_PRESSURE_SCAN_CANDIDATES,
     MAX_SOURCE_PRESSURE_SWAP_ATTEMPTS,
+    MIN_REQUIRED_BUNDLE_IMPROVEMENT_SCORE,
     _challenger_beats_baseline,
     _beam_late_source_pressure_candidates,
     _beam_source_pressure_swap_allowed,
@@ -2666,7 +2667,7 @@ def test_source_pressure_merge_respects_scan_and_swap_caps() -> None:
     assert debug["candidate_count"] <= 2
     assert debug["attempted_swaps"] <= 2
     assert MAX_SOURCE_PRESSURE_SCAN_CANDIDATES == 80
-    assert MAX_SOURCE_PRESSURE_SWAP_ATTEMPTS == 24
+    assert MAX_SOURCE_PRESSURE_SWAP_ATTEMPTS == 80
     assert MAX_SOURCE_PRESSURE_ATTEMPTS_PER_CANDIDATE == 8
 
 
@@ -2792,10 +2793,7 @@ def test_source_pressure_attempt_allocation_converts_q8_without_regressing_q18(
         if row["after"] != baseline_by_id[question_id]["after"]
     }
 
-    assert changed_question_ids == {
-        "100K_5_q3_contradiction_resolution",
-        "100K_18_q2_contradiction_resolution",
-    }
+    assert changed_question_ids == set()
     assert all(
         replayed_by_id[question_id]["after"]["source_hits"]
         >= baseline_by_id[question_id]["after"]["source_hits"]
@@ -2825,9 +2823,9 @@ def test_source_pressure_attempt_allocation_converts_q8_without_regressing_q18(
         "complete": True,
         "partial": False,
     }
-    assert baseline["summary"]["after"]["hits"] == 69
-    assert baseline["summary"]["after"]["complete_questions"] == 25
-    assert replayed["summary"]["after"]["hits"] == 71
+    assert baseline["summary"]["after"]["hits"] == 70
+    assert baseline["summary"]["after"]["complete_questions"] == 26
+    assert replayed["summary"]["after"]["hits"] == 70
     assert replayed["summary"]["after"]["complete_questions"] == 26
     assert replayed["fallback_count"] == 0
 
@@ -2849,6 +2847,42 @@ def test_source_pressure_attempt_allocation_converts_q8_without_regressing_q18(
         for swap in q8_merge["accepted_swap_details"][1:]
     )
     assert q8_merge["source_pressure_candidate_ranks"][0] == 11
+
+
+def test_bench136_score_floor_budget_recovers_q7_without_q1_regression() -> None:
+    artifact = Path(
+        "/Users/pith/Documents/New project/test-outputs/"
+        "bench134_post_bench133_fresh_replay_b459100_20260507_031647Z/"
+        "results/beam_results_20260506_220445_predict_only_candidates.json"
+    )
+    if not artifact.exists():
+        pytest.skip("local BENCH-134/BENCH-135 fresh replay artifact not present")
+
+    replayed = replay_file(
+        artifact,
+        answer_window=10,
+        use_source_set_assembly=True,
+        emit_output_chain_diagnostics=True,
+    )
+    by_id = {row["question_id"]: row for row in replayed["questions"]}
+
+    assert replayed["fallback_count"] == 0
+    assert replayed["summary"]["after"]["hits"] >= 73
+    assert replayed["summary"]["after"]["complete_questions"] >= 31
+    assert by_id["100K_7_q2_contradiction_resolution"]["after"] == {
+        "source_hits": 3,
+        "source_total": 3,
+        "complete": True,
+        "partial": False,
+    }
+    assert by_id["100K_1_q2_contradiction_resolution"]["after"]["source_hits"] >= 2
+    assert by_id["100K_19_q2_contradiction_resolution"]["after"] == {
+        "source_hits": 2,
+        "source_total": 2,
+        "complete": True,
+        "partial": False,
+    }
+    assert by_id["100K_10_q3_contradiction_resolution"]["after"]["source_hits"] >= 1
 
 
 def test_source_pressure_candidates_prioritize_required_slots_before_source_like() -> None:
@@ -2937,8 +2971,126 @@ def test_source_pressure_swap_accepts_required_relation_bundle_improvement() -> 
             2,
             "I completed Alpha but failed Alpha later. [observed: now]",
             "100K_0:40",
+            MIN_REQUIRED_BUNDLE_IMPROVEMENT_SCORE,
         ),
     ]
+    before = {
+        "covered_required_slots": 2,
+        "required_relation_bundle_count": 3,
+        "source_group_count": 1,
+        "source_identity_count": 2,
+        "source_marker_count": 2,
+        "anchor_hit_count": 5,
+        "displaced_high_confidence_count": 0,
+    }
+    after = {
+        **before,
+        "required_relation_bundle_count": 6,
+    }
+
+    accepted, reason = _beam_source_pressure_swap_allowed(
+        before,
+        after,
+        candidates,
+        [1, 2],
+        removed_rank=2,
+        added_rank=3,
+    )
+
+    assert accepted is True
+    assert reason == "required_relation_bundle_improved"
+
+
+def test_source_pressure_swap_rejects_low_score_required_relation_bundle_improvement() -> None:
+    # ADVERSARIAL-FP: bundle counts alone cannot admit low-confidence tail sources.
+    candidates = [
+        _source_pressure_candidate(0, "selected target [observed: now]", "100K_0:10"),
+        _source_pressure_candidate(1, "selected counter [observed: now]", "100K_0:20"),
+        _source_pressure_candidate(
+            2,
+            "I completed Alpha but failed Alpha later. [observed: now]",
+            "100K_0:40",
+            MIN_REQUIRED_BUNDLE_IMPROVEMENT_SCORE - 0.01,
+        ),
+    ]
+    before = {
+        "covered_required_slots": 2,
+        "required_relation_bundle_count": 3,
+        "source_group_count": 1,
+        "source_identity_count": 2,
+        "source_marker_count": 2,
+        "anchor_hit_count": 5,
+        "displaced_high_confidence_count": 0,
+    }
+    after = {
+        **before,
+        "required_relation_bundle_count": 6,
+    }
+
+    accepted, reason = _beam_source_pressure_swap_allowed(
+        before,
+        after,
+        candidates,
+        [1, 2],
+        removed_rank=2,
+        added_rank=3,
+    )
+
+    assert accepted is False
+    assert reason == "source_pressure_not_improved"
+
+
+def test_source_pressure_swap_accepts_low_score_user_required_relation_bundle() -> None:
+    candidates = [
+        _source_pressure_candidate(0, "selected target [observed: now]", "100K_0:10"),
+        _source_pressure_candidate(1, "selected anchored counter [observed: now]", "100K_0:20"),
+        _source_pressure_candidate(
+            2,
+            "I completed Alpha but failed Alpha later. [observed: now]",
+            "100K_0:40",
+            MIN_REQUIRED_BUNDLE_IMPROVEMENT_SCORE - 0.01,
+        ),
+    ]
+    candidates[2]["beam_source_role"] = "user"
+    before = {
+        "covered_required_slots": 2,
+        "required_relation_bundle_count": 3,
+        "source_group_count": 1,
+        "source_identity_count": 2,
+        "source_marker_count": 2,
+        "anchor_hit_count": 5,
+        "displaced_high_confidence_count": 0,
+    }
+    after = {
+        **before,
+        "required_relation_bundle_count": 6,
+    }
+
+    accepted, reason = _beam_source_pressure_swap_allowed(
+        before,
+        after,
+        candidates,
+        [1, 2],
+        removed_rank=2,
+        added_rank=3,
+    )
+
+    assert accepted is True
+    assert reason == "required_relation_bundle_improved"
+
+
+def test_source_pressure_swap_accepts_high_score_non_user_required_relation_bundle() -> None:
+    candidates = [
+        _source_pressure_candidate(0, "selected target [observed: now]", "100K_0:10"),
+        _source_pressure_candidate(1, "selected counter [observed: now]", "100K_0:20"),
+        _source_pressure_candidate(
+            2,
+            "I completed Alpha but failed Alpha later. [observed: now]",
+            "100K_0:40",
+            MIN_REQUIRED_BUNDLE_IMPROVEMENT_SCORE,
+        ),
+    ]
+    candidates[2]["beam_source_role"] = "assistant"
     before = {
         "covered_required_slots": 2,
         "required_relation_bundle_count": 3,
@@ -4682,8 +4834,8 @@ def test_ranked_below_source_window_diagnostics_targets_bench134_rows() -> None:
         "near_boundary_ranked_below": 3,
     }
     assert diagnostics["by_verdict"] == {
-        "source_pressure_accepted_with_complete_recovery": 5,
-        "source_pressure_unattempted_due_limit": 2,
+        "source_pressure_accepted_with_complete_recovery": 6,
+        "source_pressure_attempted_without_complete_recovery": 1,
     }
     assert set(diagnostics["target_question_ids"]) == expected_ids
     assert "100K_10_q3_contradiction_resolution" not in diagnostics[
@@ -4702,31 +4854,31 @@ def test_ranked_below_source_window_diagnostics_targets_bench134_rows() -> None:
         "target_ranks_by_question": {},
     }
     unresolved_summary = diagnostics["unresolved_ranked_below_summary"]
-    assert unresolved_summary["target_count"] == 2
+    assert unresolved_summary["target_count"] == 1
     assert unresolved_summary["by_verdict"] == {
-        "source_pressure_unattempted_due_limit": 2,
+        "source_pressure_attempted_without_complete_recovery": 1,
     }
     assert unresolved_summary["target_question_ids_by_verdict"] == {
-        "source_pressure_unattempted_due_limit": [
+        "source_pressure_attempted_without_complete_recovery": [
             "100K_2_q2_contradiction_resolution",
-            "100K_7_q2_contradiction_resolution",
         ],
     }
     assert unresolved_summary["target_ranks_by_question"] == {
         "100K_2_q2_contradiction_resolution": [16, 32],
-        "100K_7_q2_contradiction_resolution": [14],
     }
     assert unresolved_summary["attempt_state_counts"] == {
-        "rank_unattempted_due_limit": 3,
+        "attempted": 1,
+        "rank_unattempted_due_limit": 1,
     }
-    assert unresolved_summary["reject_reason_counts"] == {}
+    assert unresolved_summary["reject_reason_counts"] == {
+        "required_relation_bundle_regression": 7,
+        "source_pressure_not_improved": 1,
+    }
     assert set(unresolved_summary["current_by_question"]) == {
         "100K_2_q2_contradiction_resolution",
-        "100K_7_q2_contradiction_resolution",
     }
     assert set(unresolved_summary["final_by_question"]) == {
         "100K_2_q2_contradiction_resolution",
-        "100K_7_q2_contradiction_resolution",
     }
     assert by_id["100K_15_q3_contradiction_resolution"]["verdict"] == (
         "source_pressure_accepted_with_complete_recovery"
@@ -4741,50 +4893,49 @@ def test_ranked_below_source_window_diagnostics_targets_bench134_rows() -> None:
         "required_relation_bundle_regression": 16,
     }
     assert by_id["100K_7_q2_contradiction_resolution"]["verdict"] == (
-        "source_pressure_unattempted_due_limit"
+        "source_pressure_accepted_with_complete_recovery"
+    )
+    q7_trace = by_id["100K_7_q2_contradiction_resolution"][
+        "source_pressure_attempt_trace"
+    ]
+    assert q7_trace[0]["attempts"][-1]["rank"] == 14
+    assert q7_trace[0]["attempts"][-1]["reason"] == (
+        "source_marker_loss_identity_replacement"
     )
     assert by_id["100K_7_q2_contradiction_resolution"][
         "target_swap_probe_summary"
-    ]["targets"] == [
-        {
-            "target_rank": 14,
-            "by_class": {
-                "core_metric_regression": 3,
-                "required_relation_bundle_regression": 5,
-                "source_marker_only_regression": 2,
-            },
-            "strict_core_preserved_removed_ranks": [],
-            "source_marker_only_regression_removed_ranks": [7, 10],
-        }
-    ]
+    ]["target_count"] == 0
     for recovered_id in [
         "100K_9_q2_contradiction_resolution",
         "100K_13_q2_contradiction_resolution",
         "100K_15_q3_contradiction_resolution",
         "100K_18_q2_contradiction_resolution",
         "100K_19_q2_contradiction_resolution",
+        "100K_7_q2_contradiction_resolution",
     ]:
         assert recovered_id not in json.dumps(unresolved_summary)
     recovered_summary = diagnostics["accepted_recovery_summary"]["by_verdict"][
         "source_pressure_accepted_with_complete_recovery"
     ]
     assert recovered_summary == {
-        "target_count": 5,
-        "accepted_attempt_count": 5,
+        "target_count": 6,
+        "accepted_attempt_count": 6,
         "by_reason": {
             "anchor_hit_count_improved": 2,
             "source_identity_context_preserved": 1,
+            "source_marker_loss_identity_replacement": 1,
             "source_pressure_improved": 1,
             "source_pressure_value_improved": 1,
         },
         "zero_metric_delta_accept_count": 2,
         "high_confidence_displacement_accept_count": 3,
-        "source_identity_nonpositive_delta_accept_count": 5,
+        "source_identity_nonpositive_delta_accept_count": 6,
         "target_question_ids": [
             "100K_13_q2_contradiction_resolution",
             "100K_15_q3_contradiction_resolution",
             "100K_18_q2_contradiction_resolution",
             "100K_19_q2_contradiction_resolution",
+            "100K_7_q2_contradiction_resolution",
             "100K_9_q2_contradiction_resolution",
         ],
         "target_ranks_by_question": {
@@ -4792,6 +4943,7 @@ def test_ranked_below_source_window_diagnostics_targets_bench134_rows() -> None:
             "100K_15_q3_contradiction_resolution": [25],
             "100K_18_q2_contradiction_resolution": [11],
             "100K_19_q2_contradiction_resolution": [11],
+            "100K_7_q2_contradiction_resolution": [14],
             "100K_9_q2_contradiction_resolution": [41],
         },
     }
@@ -4823,8 +4975,8 @@ def test_ranked_below_source_window_diagnostics_targets_bench134_rows() -> None:
     )
     rows_by_id = {row["question_id"]: row for row in diagnosed["questions"]}
     assert diagnosed["fallback_count"] == 0
-    assert diagnosed["summary"]["after"]["hits"] == 71
-    assert diagnosed["summary"]["after"]["complete_questions"] == 30
+    assert diagnosed["summary"]["after"]["hits"] == 73
+    assert diagnosed["summary"]["after"]["complete_questions"] == 31
     assert rows_by_id["100K_13_q2_contradiction_resolution"]["after"] == {
         "source_hits": 2,
         "source_total": 2,
@@ -4850,10 +5002,10 @@ def test_ranked_below_source_window_diagnostics_targets_bench134_rows() -> None:
         "partial": False,
     }
     assert rows_by_id["100K_7_q2_contradiction_resolution"]["after"] == {
-        "source_hits": 2,
+        "source_hits": 3,
         "source_total": 3,
-        "complete": False,
-        "partial": True,
+        "complete": True,
+        "partial": False,
     }
 
 

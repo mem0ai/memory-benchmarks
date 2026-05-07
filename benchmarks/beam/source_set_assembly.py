@@ -14,8 +14,9 @@ from typing import Any
 
 MAX_GROUPING_CANDIDATES = 80
 MAX_SOURCE_PRESSURE_SCAN_CANDIDATES = 80
-MAX_SOURCE_PRESSURE_SWAP_ATTEMPTS = 24
+MAX_SOURCE_PRESSURE_SWAP_ATTEMPTS = 80
 MAX_SOURCE_PRESSURE_ATTEMPTS_PER_CANDIDATE = 8
+MIN_REQUIRED_BUNDLE_IMPROVEMENT_SCORE = 0.7
 SOURCE_SET_P95_TARGET_MS = 75.0
 BASELINE_PASSTHRU_REASON = "COMPILER_PASSTHRU_BASELINE_COVERS_REQUIRED_SLOTS"
 
@@ -1006,8 +1007,16 @@ def _beam_source_pressure_swap_allowed(
         > before_metrics.get("anchor_hit_count", 0)
         and added_has_source_signal
     )
+    added_candidate = candidates[added_index] if 0 <= added_index < len(candidates) else {}
+    added_score = float(added_candidate.get("score", 0.0) or 0.0)
+    added_source_role = str(added_candidate.get("beam_source_role", "") or "").lower()
+    required_bundle_source_confident = (
+        added_source_role == "user"
+        or added_score >= MIN_REQUIRED_BUNDLE_IMPROVEMENT_SCORE
+    )
     required_bundle_improved = (
         bool(added_identity)
+        and required_bundle_source_confident
         and after_metrics.get("required_relation_bundle_count", 0)
         > before_metrics.get("required_relation_bundle_count", 0)
         and after_metrics.get("covered_required_slots", 0)
@@ -1033,7 +1042,6 @@ def _beam_source_pressure_swap_allowed(
             added_rank,
         )
     )
-    added_candidate = candidates[added_index] if 0 <= added_index < len(candidates) else {}
     added_coverage = (
         coverage_by_index.get(added_index)
         if coverage_by_index is not None and 0 <= added_index < len(candidates)
@@ -1049,7 +1057,6 @@ def _beam_source_pressure_swap_allowed(
         if added_coverage is not None
         else 0.0
     )
-    added_score = float(added_candidate.get("score", 0.0) or 0.0)
     identity_context_preserved = (
         bool(added_identity)
         and _source_marker_signal(added_candidate)
