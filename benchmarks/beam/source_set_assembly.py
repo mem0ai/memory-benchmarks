@@ -778,11 +778,15 @@ def _source_pressure_candidate_value(
         for slot_id in (coverage.slot_ids if coverage else [])
         if not slot_id.endswith("_context")
     )
+    source_marker = int(_source_marker_signal(candidate))
+    source_pressure_slot_priority = required_slot_count + int(
+        bool(source_marker and len(anchors) >= 3)
+    )
     coverage_score = float((coverage.coverage_score if coverage else 0.0) or 0.0)
     return (
         int(bool(identity and identity not in selected_identities)),
-        required_slot_count,
-        int(_source_marker_signal(candidate)),
+        source_pressure_slot_priority,
+        source_marker,
         len(anchors),
         coverage_score,
     )
@@ -1113,6 +1117,7 @@ def merge_beam_late_source_pressure(
     )
     rejected_reasons: list[str] = []
     accepted_swaps: list[dict[str, Any]] = []
+    accepted_added_ranks: set[int] = set()
     attempt_trace: list[dict[str, Any]] = []
     attempted_swaps = 0
     candidate_attempt_cap = max(0, int(candidate_attempt_limit))
@@ -1138,6 +1143,9 @@ def merge_beam_late_source_pressure(
             selected,
             answer_window,
         )
+        replacement_ranks = [
+            rank for rank in replacement_ranks if rank not in accepted_added_ranks
+        ]
         accepted_this_candidate = False
         candidate_attempts = 0
         for removed_rank in replacement_ranks:
@@ -1180,6 +1188,7 @@ def merge_beam_late_source_pressure(
                         "reason": reason,
                     }
                 )
+                accepted_added_ranks.add(candidate_rank)
                 accepted_this_candidate = True
                 break
             rejected_reasons.append(reason)

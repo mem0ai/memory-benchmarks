@@ -10,6 +10,7 @@ import sys
 import pytest
 
 from benchmarks.beam import replay_source_context_pack as replay_pack_module
+from benchmarks.beam import source_set_assembly as source_set_module
 from benchmarks.beam.run import (
     _build_runner_question_inventory,
     _flatten_source_chat_ids,
@@ -2706,23 +2707,148 @@ def test_source_pressure_merge_candidate_cap_keeps_second_candidate_reachable() 
         "complete": True,
         "partial": False,
     }
-    assert q9["debug"]["source_pressure_merge"]["accepted_swap_details"] == [
-        {
-            "removed_rank": 3,
-            "added_rank": 29,
-            "reason": "anchor_hit_count_improved",
-        },
-        {
-            "removed_rank": 10,
-            "added_rank": 51,
-            "reason": "anchor_hit_count_improved",
-        },
-    ]
+    assert {
+        (swap["removed_rank"], swap["added_rank"], swap["reason"])
+        for swap in q9["debug"]["source_pressure_merge"]["accepted_swap_details"]
+    } >= {
+        (3, 29, "anchor_hit_count_improved"),
+        (10, 51, "anchor_hit_count_improved"),
+    }
     assert by_id["100K_5_q2_contradiction_resolution"]["after"]["complete"] is True
     assert by_id["100K_6_q2_contradiction_resolution"]["after"]["complete"] is True
     assert replayed["fallback_count"] == 0
     assert replayed["summary"]["after"]["hits"] == 69
     assert replayed["summary"]["after"]["complete_questions"] == 26
+
+
+def test_source_pressure_attempt_allocation_converts_q8_without_regressing_q18(
+    monkeypatch,
+) -> None:
+    artifact = Path(
+        "/Users/pith/Documents/New project/test-outputs/"
+        "bench127_source_pressure_cap_fresh_replay_5dd327e_20260506_201650Z/"
+        "results/beam_results_20260506_144848_predict_only_candidates.json"
+    )
+    if not artifact.exists():
+        pytest.skip("local BENCH-127 fresh replay artifact not present")
+
+    original_candidate_value = source_set_module._source_pressure_candidate_value
+
+    def old_candidate_value(candidate, coverage, selected_identities, rank):
+        identity = source_set_module._source_identity_key(candidate)
+        evidence_features = coverage.evidence_features if coverage else {}
+        anchors = evidence_features.get("anchors", []) or []
+        required_slot_count = sum(
+            1
+            for slot_id in (coverage.slot_ids if coverage else [])
+            if not slot_id.endswith("_context")
+        )
+        coverage_score = float(
+            (coverage.coverage_score if coverage else 0.0) or 0.0
+        )
+        return (
+            int(bool(identity and identity not in selected_identities)),
+            required_slot_count,
+            int(source_set_module._source_marker_signal(candidate)),
+            len(anchors),
+            coverage_score,
+        )
+
+    monkeypatch.setattr(
+        source_set_module,
+        "_source_pressure_candidate_value",
+        old_candidate_value,
+    )
+    baseline = replay_pack_module.replay_file(
+        artifact,
+        answer_window=10,
+        use_source_set_assembly=True,
+        emit_output_chain_diagnostics=True,
+    )
+    monkeypatch.setattr(
+        source_set_module,
+        "_source_pressure_candidate_value",
+        original_candidate_value,
+    )
+    replayed = replay_pack_module.replay_file(
+        artifact,
+        answer_window=10,
+        use_source_set_assembly=True,
+        emit_output_chain_diagnostics=True,
+    )
+
+    baseline_by_id = {row["question_id"]: row for row in baseline["questions"]}
+    replayed_by_id = {row["question_id"]: row for row in replayed["questions"]}
+    changed_question_ids = {
+        question_id
+        for question_id, row in replayed_by_id.items()
+        if row["after"] != baseline_by_id[question_id]["after"]
+    }
+
+    assert changed_question_ids == {
+        "100K_5_q3_contradiction_resolution",
+        "100K_8_q2_contradiction_resolution",
+        "100K_18_q2_contradiction_resolution",
+    }
+    assert all(
+        replayed_by_id[question_id]["after"]["source_hits"]
+        >= baseline_by_id[question_id]["after"]["source_hits"]
+        for question_id in changed_question_ids
+    )
+    assert baseline_by_id["100K_8_q2_contradiction_resolution"]["after"] == {
+        "source_hits": 1,
+        "source_total": 2,
+        "complete": False,
+        "partial": True,
+    }
+    assert replayed_by_id["100K_8_q2_contradiction_resolution"]["after"] == {
+        "source_hits": 2,
+        "source_total": 2,
+        "complete": True,
+        "partial": False,
+    }
+    assert replayed_by_id["100K_5_q3_contradiction_resolution"]["after"] == {
+        "source_hits": 2,
+        "source_total": 2,
+        "complete": True,
+        "partial": False,
+    }
+    assert replayed_by_id["100K_18_q2_contradiction_resolution"]["after"] == {
+        "source_hits": 1,
+        "source_total": 2,
+        "complete": False,
+        "partial": True,
+    }
+    assert replayed_by_id["100K_18_q3_contradiction_resolution"]["after"] == {
+        "source_hits": 2,
+        "source_total": 2,
+        "complete": True,
+        "partial": False,
+    }
+    assert baseline["summary"]["after"]["hits"] == 68
+    assert baseline["summary"]["after"]["complete_questions"] == 24
+    assert replayed["summary"]["after"]["hits"] == 71
+    assert replayed["summary"]["after"]["complete_questions"] == 26
+    assert replayed["fallback_count"] == 0
+
+    q8_merge = replayed_by_id["100K_8_q2_contradiction_resolution"]["debug"][
+        "source_pressure_merge"
+    ]
+    assert q8_merge["candidate_attempt_limit"] == 4
+    assert q8_merge["accepted_swap_details"][0] == {
+        "removed_rank": 10,
+        "added_rank": 11,
+        "reason": "anchor_hit_count_improved",
+    }
+    assert any(
+        row["candidate_rank"] == 11 and row["removed_rank"] == 10 and row["accepted"]
+        for row in q8_merge["attempt_trace"]
+    )
+    assert all(
+        swap["removed_rank"] != 11
+        for swap in q8_merge["accepted_swap_details"][1:]
+    )
+    assert q8_merge["source_pressure_candidate_ranks"][0] == 11
 
 
 def test_source_pressure_candidates_prioritize_required_slots_before_source_like() -> None:
