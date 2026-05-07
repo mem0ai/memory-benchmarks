@@ -1171,6 +1171,61 @@ def _accepted_recovery_summary(
     }
 
 
+def _unresolved_ranked_below_summary(
+    targets: list[dict[str, Any]],
+) -> dict[str, Any]:
+    unresolved_targets = [
+        target
+        for target in targets
+        if not str(target.get("verdict", "")).startswith("source_pressure_accepted_")
+    ]
+    by_verdict: Counter[str] = Counter()
+    attempt_state_counts: Counter[str] = Counter()
+    reject_reason_counts: Counter[str] = Counter()
+    target_question_ids_by_verdict: dict[str, list[str]] = {}
+    target_ranks_by_question: dict[str, list[int]] = {}
+    current_by_question: dict[str, dict[str, Any]] = {}
+    final_by_question: dict[str, dict[str, Any]] = {}
+
+    for target in unresolved_targets:
+        question_id = str(target.get("question_id", ""))
+        verdict = str(target.get("verdict", "") or "")
+        by_verdict[verdict] += 1
+        if question_id:
+            target_question_ids_by_verdict.setdefault(verdict, []).append(question_id)
+            target_ranks_by_question[question_id] = list(
+                target.get("ranked_below_source_ranks") or []
+            )
+            current_by_question[question_id] = dict(target.get("current") or {})
+            final_by_question[question_id] = dict(target.get("final") or {})
+
+        for trace in target.get("source_pressure_attempt_trace") or []:
+            for state in trace.get("limit_states") or []:
+                attempt_state_counts[str(state)] += 1
+            for attempt in trace.get("attempts") or []:
+                if attempt.get("accepted"):
+                    continue
+                reason = str(attempt.get("reason", "") or "")
+                if reason:
+                    reject_reason_counts[reason] += 1
+
+    return {
+        "target_count": len(unresolved_targets),
+        "by_verdict": dict(sorted(by_verdict.items())),
+        "target_question_ids_by_verdict": {
+            verdict: sorted(question_ids)
+            for verdict, question_ids in sorted(
+                target_question_ids_by_verdict.items()
+            )
+        },
+        "target_ranks_by_question": dict(sorted(target_ranks_by_question.items())),
+        "attempt_state_counts": dict(sorted(attempt_state_counts.items())),
+        "reject_reason_counts": dict(sorted(reject_reason_counts.items())),
+        "current_by_question": dict(sorted(current_by_question.items())),
+        "final_by_question": dict(sorted(final_by_question.items())),
+    }
+
+
 def _build_ranked_below_source_window_diagnostics(
     replay_result: dict[str, Any],
     evaluations: list[dict[str, Any]],
@@ -1272,6 +1327,7 @@ def _build_ranked_below_source_window_diagnostics(
             targets,
             "source_pressure_accepted_without_complete_recovery",
         ),
+        "unresolved_ranked_below_summary": _unresolved_ranked_below_summary(targets),
         "targets": targets,
     }
 

@@ -4570,6 +4570,51 @@ def test_ranked_below_source_window_diagnostics_targets_bench134_rows() -> None:
         "target_question_ids": [],
         "target_ranks_by_question": {},
     }
+    unresolved_summary = diagnostics["unresolved_ranked_below_summary"]
+    assert unresolved_summary["target_count"] == 3
+    assert unresolved_summary["by_verdict"] == {
+        "source_pressure_attempted_without_complete_recovery": 1,
+        "source_pressure_unattempted_due_limit": 2,
+    }
+    assert unresolved_summary["target_question_ids_by_verdict"] == {
+        "source_pressure_attempted_without_complete_recovery": [
+            "100K_15_q3_contradiction_resolution"
+        ],
+        "source_pressure_unattempted_due_limit": [
+            "100K_2_q2_contradiction_resolution",
+            "100K_7_q2_contradiction_resolution",
+        ],
+    }
+    assert unresolved_summary["target_ranks_by_question"] == {
+        "100K_15_q3_contradiction_resolution": [25],
+        "100K_2_q2_contradiction_resolution": [16, 32],
+        "100K_7_q2_contradiction_resolution": [14],
+    }
+    assert unresolved_summary["attempt_state_counts"] == {
+        "attempted": 1,
+        "rank_unattempted_due_limit": 3,
+    }
+    assert unresolved_summary["reject_reason_counts"] == {
+        "required_slot_regression": 1,
+        "source_pressure_not_improved": 7,
+    }
+    assert set(unresolved_summary["current_by_question"]) == {
+        "100K_15_q3_contradiction_resolution",
+        "100K_2_q2_contradiction_resolution",
+        "100K_7_q2_contradiction_resolution",
+    }
+    assert set(unresolved_summary["final_by_question"]) == {
+        "100K_15_q3_contradiction_resolution",
+        "100K_2_q2_contradiction_resolution",
+        "100K_7_q2_contradiction_resolution",
+    }
+    for recovered_id in [
+        "100K_9_q2_contradiction_resolution",
+        "100K_13_q2_contradiction_resolution",
+        "100K_18_q2_contradiction_resolution",
+        "100K_19_q2_contradiction_resolution",
+    ]:
+        assert recovered_id not in json.dumps(unresolved_summary)
     recovered_summary = diagnostics["accepted_recovery_summary"]["by_verdict"][
         "source_pressure_accepted_with_complete_recovery"
     ]
@@ -4681,6 +4726,7 @@ def test_ranked_below_source_window_diagnostics_payload_is_compact() -> None:
     summaries = [
         diagnostics["accepted_without_recovery_summary"],
         diagnostics["accepted_recovery_summary"],
+        diagnostics["unresolved_ranked_below_summary"],
     ]
 
     for target in diagnostics["targets"]:
