@@ -998,6 +998,61 @@ def _beam_source_pressure_swap_allowed(
     return True, "source_pressure_improved"
 
 
+SOURCE_PRESSURE_TRACE_METRIC_KEYS = (
+    "covered_required_slots",
+    "source_identity_count",
+    "source_group_count",
+    "required_relation_bundle_count",
+    "source_marker_count",
+    "anchor_hit_count",
+    "displaced_high_confidence_count",
+)
+
+
+def _compact_source_pressure_metrics(metrics: dict[str, Any]) -> dict[str, int | float]:
+    compact: dict[str, int | float] = {}
+    for key in SOURCE_PRESSURE_TRACE_METRIC_KEYS:
+        value = metrics.get(key, 0)
+        if isinstance(value, float):
+            compact[key] = round(value, 6)
+        else:
+            compact[key] = int(value or 0)
+    return compact
+
+
+def _source_pressure_metric_delta(
+    before_metrics: dict[str, Any],
+    after_metrics: dict[str, Any],
+) -> dict[str, int | float]:
+    before = _compact_source_pressure_metrics(before_metrics)
+    after = _compact_source_pressure_metrics(after_metrics)
+    return {
+        key: round(float(after.get(key, 0)) - float(before.get(key, 0)), 6)
+        for key in SOURCE_PRESSURE_TRACE_METRIC_KEYS
+    }
+
+
+def _source_pressure_attempt_trace_row(
+    candidate_rank: int,
+    removed_rank: int | None,
+    accepted: bool,
+    reason: str,
+    limit_state: str,
+    before_metrics: dict[str, Any],
+    after_metrics: dict[str, Any],
+) -> dict[str, Any]:
+    return {
+        "candidate_rank": int(candidate_rank),
+        "removed_rank": int(removed_rank) if removed_rank is not None else None,
+        "accepted": bool(accepted),
+        "reason": str(reason),
+        "limit_state": str(limit_state),
+        "before_metrics": _compact_source_pressure_metrics(before_metrics),
+        "after_metrics": _compact_source_pressure_metrics(after_metrics),
+        "metric_delta": _source_pressure_metric_delta(before_metrics, after_metrics),
+    }
+
+
 def merge_beam_late_source_pressure(
     candidates: list[dict[str, Any]],
     query: str,
@@ -1009,6 +1064,7 @@ def merge_beam_late_source_pressure(
     scan_limit: int = MAX_SOURCE_PRESSURE_SCAN_CANDIDATES,
     swap_attempt_limit: int = MAX_SOURCE_PRESSURE_SWAP_ATTEMPTS,
     candidate_attempt_limit: int = MAX_SOURCE_PRESSURE_ATTEMPTS_PER_CANDIDATE,
+    emit_attempt_trace: bool = False,
 ) -> dict[str, Any]:
     """Apply bounded, slot-preserving late source-pressure swaps."""
     selected = [
@@ -1057,11 +1113,24 @@ def merge_beam_late_source_pressure(
     )
     rejected_reasons: list[str] = []
     accepted_swaps: list[dict[str, Any]] = []
+    attempt_trace: list[dict[str, Any]] = []
     attempted_swaps = 0
     candidate_attempt_cap = max(0, int(candidate_attempt_limit))
 
     for candidate_rank in pressure_candidates[: max(0, swap_attempt_limit)]:
         if attempted_swaps >= swap_attempt_limit:
+            if emit_attempt_trace:
+                attempt_trace.append(
+                    _source_pressure_attempt_trace_row(
+                        candidate_rank,
+                        None,
+                        False,
+                        "swap_attempt_limit_reached",
+                        "candidate_unattempted_due_limit",
+                        current_metrics,
+                        current_metrics,
+                    )
+                )
             break
         replacement_ranks = _beam_replaceable_ranks_by_weakness(
             candidates,
@@ -1089,6 +1158,18 @@ def merge_beam_late_source_pressure(
                 removed_rank,
                 candidate_rank,
             )
+            if emit_attempt_trace:
+                attempt_trace.append(
+                    _source_pressure_attempt_trace_row(
+                        candidate_rank,
+                        removed_rank,
+                        accepted,
+                        reason,
+                        "attempted",
+                        current_metrics,
+                        after_metrics,
+                    )
+                )
             if accepted:
                 selected = proposed
                 current_metrics = after_metrics
@@ -1102,6 +1183,23 @@ def merge_beam_late_source_pressure(
                 accepted_this_candidate = True
                 break
             rejected_reasons.append(reason)
+        if (
+            emit_attempt_trace
+            and not accepted_this_candidate
+            and candidate_attempts == 0
+            and candidate_attempt_cap <= 0
+        ):
+            attempt_trace.append(
+                _source_pressure_attempt_trace_row(
+                    candidate_rank,
+                    None,
+                    False,
+                    "candidate_attempt_limit_reached",
+                    "candidate_unattempted_due_limit",
+                    current_metrics,
+                    current_metrics,
+                )
+            )
         if accepted_this_candidate and attempted_swaps >= swap_attempt_limit:
             break
 
@@ -1135,6 +1233,14 @@ def merge_beam_late_source_pressure(
             "after_metrics": current_metrics,
             "selected_ordered_original_ranks": full_order,
             "used_gold": False,
+            **(
+                {
+                    "source_pressure_candidate_ranks": pressure_candidates,
+                    "attempt_trace": attempt_trace,
+                }
+                if emit_attempt_trace
+                else {}
+            ),
         },
     }
 

@@ -146,6 +146,7 @@ def replay_evaluation(
     answer_window: int,
     use_source_set_assembly: bool = False,
     use_source_pressure_merge: bool = True,
+    emit_source_pressure_attempt_trace: bool = False,
 ) -> dict[str, Any]:
     """Replay context packing for one saved BEAM evaluation."""
     candidates, source_ranks, replay_surface = replay_candidate_surface(evaluation)
@@ -198,6 +199,7 @@ def replay_evaluation(
                 str(evaluation.get("question_type", "unknown")),
                 challenger_debug.get("selected_ordered_original_ranks", []),
                 answer_window,
+                emit_attempt_trace=emit_source_pressure_attempt_trace,
             )
             debug["source_pressure_merge"] = pressure["debug"]
             if pressure["debug"]["decision"] == "source_pressure_merged":
@@ -840,6 +842,83 @@ def _pairwise_boundary_discriminator(
     return pairs
 
 
+def _boundary_source_pressure_attempt_trace(
+    replay_row: dict[str, Any],
+    boundary_ranks: list[int],
+) -> list[dict[str, Any]]:
+    pressure = ((replay_row.get("debug") or {}).get("source_pressure_merge") or {})
+    attempt_trace = list(pressure.get("attempt_trace") or [])
+    candidate_ranks = {
+        int(rank)
+        for rank in (pressure.get("source_pressure_candidate_ranks") or [])
+        if isinstance(rank, int) or str(rank).isdigit()
+    }
+    by_candidate: dict[int, list[dict[str, Any]]] = {}
+    for row in attempt_trace:
+        rank = _optional_int(row.get("candidate_rank"))
+        if rank is None:
+            continue
+        by_candidate.setdefault(rank, []).append(row)
+
+    def boundary_state(state: str) -> str:
+        if state == "candidate_not_considered":
+            return "rank_not_considered"
+        if state == "candidate_unattempted_due_limit":
+            return "rank_unattempted_due_limit"
+        return state
+
+    def boundary_attempt_row(row: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "rank": _optional_int(row.get("candidate_rank")),
+            "removed_rank": _optional_int(row.get("removed_rank")),
+            "accepted": bool(row.get("accepted")),
+            "reason": str(row.get("reason", "") or ""),
+            "limit_state": boundary_state(str(row.get("limit_state", "") or "")),
+            "before_metrics": row.get("before_metrics") or {},
+            "after_metrics": row.get("after_metrics") or {},
+            "metric_delta": row.get("metric_delta") or {},
+        }
+
+    trace: list[dict[str, Any]] = []
+    for rank in boundary_ranks:
+        rows = by_candidate.get(rank, [])
+        if rows:
+            limit_states = sorted(
+                {
+                    boundary_state(str(row.get("limit_state", "") or ""))
+                    for row in rows
+                    if row.get("limit_state")
+                }
+            )
+            trace.append(
+                {
+                    "boundary_rank": int(rank),
+                    "considered": True,
+                    "attempted": any(
+                        row.get("limit_state") == "attempted" for row in rows
+                    ),
+                    "accepted": any(bool(row.get("accepted")) for row in rows),
+                    "limit_states": limit_states,
+                    "attempts": [boundary_attempt_row(row) for row in rows],
+                }
+            )
+            continue
+        considered = int(rank) in candidate_ranks
+        trace.append(
+            {
+                "boundary_rank": int(rank),
+                "considered": considered,
+                "attempted": False,
+                "accepted": False,
+                "limit_states": [
+                    "rank_unattempted_due_limit" if considered else "rank_not_considered"
+                ],
+                "attempts": [],
+            }
+        )
+    return trace
+
+
 def _boundary_discriminator_verdict(
     target_type: str,
     pairwise_discriminator: list[dict[str, Any]],
@@ -896,6 +975,7 @@ def _build_boundary_discriminator_diagnostics(
             feature_matrix,
             boundary_ranks,
         )
+        replay_row = replay_rows_by_id.get(question_id, {})
         verdict = _boundary_discriminator_verdict(
             target_type,
             pairwise_discriminator,
@@ -914,6 +994,10 @@ def _build_boundary_discriminator_diagnostics(
                 "deeper_source_ranks": deeper_ranks,
                 "feature_matrix": feature_matrix,
                 "pairwise_discriminator": pairwise_discriminator,
+                "source_pressure_attempt_trace": _boundary_source_pressure_attempt_trace(
+                    replay_row,
+                    boundary_ranks,
+                ),
                 "verdict": verdict,
             }
         )
@@ -1106,6 +1190,7 @@ def replay_file(
             answer_window,
             use_source_set_assembly=use_source_set_assembly,
             use_source_pressure_merge=use_source_pressure_merge,
+            emit_source_pressure_attempt_trace=emit_output_chain_diagnostics,
         )
         for evaluation in evaluations
     ]

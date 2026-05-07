@@ -2878,6 +2878,88 @@ def test_source_pressure_swap_rejects_bundle_improvement_with_marker_regression(
     assert reason == "source_pressure_not_improved"
 
 
+def test_source_pressure_merge_attempt_trace_records_accept_and_reject() -> None:
+    accepted_candidates = [
+        _source_pressure_candidate(
+            0,
+            "I completed the Project Beacon rollout and it passed on 2024-01-01. [observed: now]",
+            "100K_0:10",
+            0.92,
+        ),
+        _source_pressure_candidate(
+            1,
+            "I failed the Project Beacon rollout check on 2024-01-02. [observed: now]",
+            "100K_0:20",
+            0.91,
+        ),
+        _source_pressure_candidate(2, "generic filler", "", 0.20),
+        _source_pressure_candidate(
+            3,
+            "Project Beacon rollout pass fail evidence with direct Alpha HTTP source detail.",
+            "100K_0:40",
+            0.60,
+        ),
+    ]
+
+    default_merge = merge_beam_late_source_pressure(
+        accepted_candidates,
+        "Did Project Beacon pass or fail with Alpha HTTP evidence?",
+        "contradiction_resolution",
+        [1, 2, 3, 4],
+        answer_window=3,
+    )
+    traced_merge = merge_beam_late_source_pressure(
+        accepted_candidates,
+        "Did Project Beacon pass or fail with Alpha HTTP evidence?",
+        "contradiction_resolution",
+        [1, 2, 3, 4],
+        answer_window=3,
+        emit_attempt_trace=True,
+    )
+
+    assert "attempt_trace" not in default_merge["debug"]
+    accepted_rows = traced_merge["debug"]["attempt_trace"]
+    assert any(row["accepted"] for row in accepted_rows)
+    assert all(row["limit_state"] == "attempted" for row in accepted_rows)
+    assert all("metric_delta" in row for row in accepted_rows)
+
+    rejected_candidates = [
+        _source_pressure_candidate(
+            0,
+            "I completed the Project Beacon rollout and it passed on 2024-01-01. [observed: now]",
+            "100K_0:10",
+            0.92,
+        ),
+        _source_pressure_candidate(
+            1,
+            "I failed the Project Beacon rollout check on 2024-01-02. [observed: now]",
+            "100K_0:20",
+            0.91,
+        ),
+        _source_pressure_candidate(2, "generic filler", "", 0.20),
+        _source_pressure_candidate(
+            3,
+            "Project Beacon rollout pass fail evidence with direct Alpha HTTP detail.",
+            "",
+            0.60,
+        ),
+    ]
+
+    rejected_merge = merge_beam_late_source_pressure(
+        rejected_candidates,
+        "Did Project Beacon pass or fail with Alpha HTTP evidence?",
+        "contradiction_resolution",
+        [1, 2, 3, 4],
+        answer_window=3,
+        emit_attempt_trace=True,
+    )
+    rejected_rows = rejected_merge["debug"]["attempt_trace"]
+    assert any(
+        not row["accepted"] and row["reason"] == "source_pressure_not_improved"
+        for row in rejected_rows
+    )
+
+
 def test_source_pressure_merge_runtime_sources_exclude_gold_fields() -> None:
     sources = "\n".join(
         [
@@ -3854,12 +3936,63 @@ def test_boundary_discriminator_diagnostics_targets_bench128_rows() -> None:
             forbidden not in json.dumps(pairwise).lower()
             for forbidden in ("question", "candidate", "memory", "answer", "judge")
         )
+        attempt_trace = target["source_pressure_attempt_trace"]
+        assert len(attempt_trace) == len(target["boundary_source_ranks"])
+        assert all(
+            forbidden not in json.dumps(attempt_trace).lower()
+            for forbidden in ("question", "candidate", "memory", "answer", "judge")
+        )
+        for trace in attempt_trace:
+            assert set(trace) == {
+                "boundary_rank",
+                "considered",
+                "attempted",
+                "accepted",
+                "limit_states",
+                "attempts",
+            }
+            assert trace["boundary_rank"] in target["boundary_source_ranks"]
+            assert trace["limit_states"]
         if target["target_type"] == "primary_boundary":
             assert target["verdict"] == "boundary_diagnostic_positive"
             assert pairwise
             assert any(pair["selected_source_marker"] for pair in pairwise)
         else:
             assert target["verdict"] == "mixed_requires_deep_recovery"
+
+
+def test_boundary_discriminator_diagnostics_include_source_pressure_attempt_trace() -> None:
+    artifact = Path(
+        "/Users/pith/Documents/New project/test-outputs/"
+        "bench127_source_pressure_cap_fresh_replay_5dd327e_20260506_201650Z/"
+        "results/beam_results_20260506_144848_predict_only_candidates.json"
+    )
+    if not artifact.exists():
+        pytest.skip("local BENCH-127 fresh replay artifact not present")
+
+    diagnosed = replay_file(
+        artifact,
+        answer_window=10,
+        use_source_set_assembly=True,
+        emit_output_chain_diagnostics=True,
+    )
+    diagnostics = diagnosed["output_chain_diagnostics"][
+        "boundary_discriminator_diagnostics"
+    ]
+    by_id = {target["question_id"]: target for target in diagnostics["targets"]}
+
+    q8_trace = by_id["100K_8_q2_contradiction_resolution"][
+        "source_pressure_attempt_trace"
+    ][0]
+    assert q8_trace["boundary_rank"] == 11
+    assert q8_trace["limit_states"]
+
+    q18_trace = by_id["100K_18_q3_contradiction_resolution"][
+        "source_pressure_attempt_trace"
+    ][0]
+    assert q18_trace["boundary_rank"] == 13
+    assert q18_trace["accepted"] is True
+    assert any(row["accepted"] for row in q18_trace["attempts"])
 
 
 def test_source_contract_diagnostics_missing_fields_requires_review() -> None:
