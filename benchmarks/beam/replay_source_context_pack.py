@@ -1221,6 +1221,8 @@ def _accepted_recovery_summary(
 
 def _unresolved_ranked_below_summary(
     targets: list[dict[str, Any]],
+    *,
+    include_contract_partition: bool = True,
 ) -> dict[str, Any]:
     unresolved_targets = [
         target
@@ -1257,7 +1259,7 @@ def _unresolved_ranked_below_summary(
                 if reason:
                     reject_reason_counts[reason] += 1
 
-    return {
+    summary = {
         "target_count": len(unresolved_targets),
         "by_verdict": dict(sorted(by_verdict.items())),
         "target_question_ids_by_verdict": {
@@ -1271,6 +1273,35 @@ def _unresolved_ranked_below_summary(
         "reject_reason_counts": dict(sorted(reject_reason_counts.items())),
         "current_by_question": dict(sorted(current_by_question.items())),
         "final_by_question": dict(sorted(final_by_question.items())),
+    }
+    if include_contract_partition:
+        summary["by_source_contract"] = _unresolved_ranked_below_contract_partition(
+            unresolved_targets
+        )
+    return summary
+
+
+def _unresolved_ranked_below_contract_partition(
+    unresolved_targets: list[dict[str, Any]],
+) -> dict[str, Any]:
+    partitions = {
+        "review_required": [
+            target
+            for target in unresolved_targets
+            if target.get("source_contract_review_state") == "review_required"
+        ],
+        "behavior_candidate": [
+            target
+            for target in unresolved_targets
+            if target.get("source_contract_review_state") != "review_required"
+        ],
+    }
+    return {
+        name: _unresolved_ranked_below_summary(
+            partition_targets,
+            include_contract_partition=False,
+        )
+        for name, partition_targets in partitions.items()
     }
 
 
@@ -1405,6 +1436,7 @@ def _build_ranked_below_source_window_diagnostics(
     replay_result: dict[str, Any],
     evaluations: list[dict[str, Any]],
     answer_window: int,
+    review_required_question_ids: set[str] | None = None,
 ) -> dict[str, Any]:
     replay_rows_by_id = {
         row.get("question_id"): row
@@ -1414,6 +1446,7 @@ def _build_ranked_below_source_window_diagnostics(
     targets: list[dict[str, Any]] = []
     by_target_type: Counter[str] = Counter()
     by_verdict: Counter[str] = Counter()
+    review_required_questions = set(review_required_question_ids or set())
 
     for evaluation in evaluations:
         top10 = _compact_cutoff(evaluation, "top_10")
@@ -1455,12 +1488,18 @@ def _build_ranked_below_source_window_diagnostics(
         )
         final = _compact_replay_after(replay_row)
         verdict = _ranked_below_verdict(target_type, attempt_trace, top10, final)
+        contract_review_state = (
+            "review_required"
+            if str(question_id or "") in review_required_questions
+            else "behavior_candidate"
+        )
 
         by_target_type[target_type] += 1
         by_verdict[verdict] += 1
         targets.append(
             {
                 "question_id": question_id,
+                "source_contract_review_state": contract_review_state,
                 "target_type": target_type,
                 "current": top10,
                 "final": final,
@@ -1494,9 +1533,33 @@ def _build_ranked_below_source_window_diagnostics(
         for target in targets
         if target.get("target_type") == "mixed_boundary_and_deep_ranked_below"
     )
+    review_required_targets = [
+        target
+        for target in targets
+        if target.get("source_contract_review_state") == "review_required"
+    ]
+    behavior_candidate_targets = [
+        target
+        for target in targets
+        if target.get("source_contract_review_state") != "review_required"
+    ]
     return {
         "enabled": True,
         "target_count": len(targets),
+        "source_contract_partition": {
+            "review_required_target_count": len(review_required_targets),
+            "behavior_candidate_target_count": len(behavior_candidate_targets),
+            "review_required_question_ids": sorted(
+                str(target.get("question_id", ""))
+                for target in review_required_targets
+                if target.get("question_id")
+            ),
+            "behavior_candidate_question_ids": sorted(
+                str(target.get("question_id", ""))
+                for target in behavior_candidate_targets
+                if target.get("question_id")
+            ),
+        },
         "near_boundary_count": near_boundary_count,
         "deep_count": deep_count,
         "mixed_count": mixed_count,
@@ -1610,6 +1673,12 @@ def build_output_chain_diagnostics(
             }
         )
 
+    review_required_question_ids = {
+        str(target.get("question_id", "") or "")
+        for target in targets
+        if (target.get("source_contract") or {}).get("review_required")
+    }
+
     return {
         "enabled": True,
         "target_count": len(targets),
@@ -1629,6 +1698,7 @@ def build_output_chain_diagnostics(
                 replay_result,
                 evaluations,
                 answer_window,
+                review_required_question_ids,
             )
         ),
     }

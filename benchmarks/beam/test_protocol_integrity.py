@@ -5024,6 +5024,62 @@ def test_ranked_below_source_window_diagnostics_targets_bench134_rows() -> None:
     }
 
 
+def test_ranked_below_source_window_diagnostics_partitions_review_required_rows() -> None:
+    artifact = Path(
+        "/Users/pith/Documents/New project/test-outputs/"
+        "bench139_alias_diag_fresh_replay_00ad646_20260507_200401Z/"
+        "results/beam_results_20260507_131155_predict_only_candidates.json"
+    )
+    if not artifact.exists():
+        pytest.skip("local BENCH-139 fresh q2/q7 replay artifact not present")
+
+    diagnosed = replay_file(
+        artifact,
+        answer_window=10,
+        use_source_set_assembly=True,
+        emit_output_chain_diagnostics=True,
+    )
+    diagnostics = diagnosed["output_chain_diagnostics"][
+        "ranked_below_source_window_diagnostics"
+    ]
+    partition = diagnostics["source_contract_partition"]
+
+    assert partition["review_required_question_ids"] == [
+        "100K_2_q2_contradiction_resolution",
+    ]
+    assert partition["behavior_candidate_question_ids"] == [
+        "100K_7_q2_contradiction_resolution",
+    ]
+
+    unresolved = diagnostics["unresolved_ranked_below_summary"]
+    assert unresolved["target_ranks_by_question"] == {
+        "100K_2_q2_contradiction_resolution": [17, 39],
+        "100K_7_q2_contradiction_resolution": [51, 72],
+    }
+    assert unresolved["by_source_contract"]["review_required"][
+        "target_question_ids_by_verdict"
+    ] == {
+        "source_pressure_unattempted_due_limit": [
+            "100K_2_q2_contradiction_resolution",
+        ],
+    }
+    assert unresolved["by_source_contract"]["behavior_candidate"][
+        "target_question_ids_by_verdict"
+    ] == {
+        "source_pressure_attempted_without_complete_recovery": [
+            "100K_7_q2_contradiction_resolution",
+        ],
+    }
+
+    by_id = {target["question_id"]: target for target in diagnostics["targets"]}
+    assert by_id["100K_2_q2_contradiction_resolution"][
+        "source_contract_review_state"
+    ] == "review_required"
+    assert by_id["100K_7_q2_contradiction_resolution"][
+        "source_contract_review_state"
+    ] == "behavior_candidate"
+
+
 def test_ranked_below_source_window_diagnostics_payload_is_compact() -> None:
     artifact = Path(
         "/Users/pith/Documents/New project/test-outputs/"
