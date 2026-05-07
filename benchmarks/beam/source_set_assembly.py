@@ -1105,6 +1105,57 @@ def _source_pressure_metric_delta(
     }
 
 
+def _source_pressure_rank_features(
+    candidate: dict[str, Any],
+    coverage: BeamCandidateCoverage | None,
+) -> dict[str, Any]:
+    evidence_features = coverage.evidence_features if coverage else {}
+    anchors = evidence_features.get("anchors", []) or []
+    slots = sorted(str(slot_id) for slot_id in (coverage.slot_ids if coverage else ()))
+    required_slot_count = sum(1 for slot_id in slots if not slot_id.endswith("_context"))
+    return {
+        "has_source_identity": bool(_source_identity_key(candidate)),
+        "has_source_marker": bool(_source_marker_signal(candidate)),
+        "slots": slots,
+        "required_slot_count": required_slot_count,
+        "anchor_count": len(anchors),
+        "source_like_score": round(
+            float(evidence_features.get("source_like_score", 0.0) or 0.0),
+            6,
+        ),
+    }
+
+
+def _source_pressure_placeholder_displacement_signal(
+    added_features: dict[str, Any],
+    removed_features: dict[str, Any],
+    reason: str,
+    metric_delta: dict[str, int | float],
+) -> str:
+    added_has_identity = bool(added_features.get("has_source_identity"))
+    removed_has_identity = bool(removed_features.get("has_source_identity"))
+    if (
+        added_has_identity
+        and not removed_has_identity
+        and reason == "required_relation_bundle_regression"
+    ):
+        return "identity_candidate_blocked_by_relation_bundle"
+    if (
+        added_has_identity
+        and not removed_has_identity
+        and reason == "required_slot_regression"
+    ):
+        return "identity_candidate_blocked_by_required_slot"
+    if added_has_identity and reason == "source_pressure_not_improved":
+        return "identity_candidate_not_value_dominant"
+    if not added_has_identity and (
+        added_features.get("has_source_marker")
+        or float(added_features.get("source_like_score", 0.0) or 0.0) >= 0.35
+    ):
+        return "non_identity_source_signal_blocked"
+    return "none"
+
+
 def _source_pressure_attempt_trace_row(
     candidate_rank: int,
     removed_rank: int | None,
@@ -1113,8 +1164,11 @@ def _source_pressure_attempt_trace_row(
     limit_state: str,
     before_metrics: dict[str, Any],
     after_metrics: dict[str, Any],
+    candidate_features: dict[str, Any] | None = None,
+    removed_features: dict[str, Any] | None = None,
+    placeholder_displacement_signal: str | None = None,
 ) -> dict[str, Any]:
-    return {
+    row = {
         "candidate_rank": int(candidate_rank),
         "removed_rank": int(removed_rank) if removed_rank is not None else None,
         "accepted": bool(accepted),
@@ -1124,6 +1178,17 @@ def _source_pressure_attempt_trace_row(
         "after_metrics": _compact_source_pressure_metrics(after_metrics),
         "metric_delta": _source_pressure_metric_delta(before_metrics, after_metrics),
     }
+    if (
+        removed_rank is not None
+        and placeholder_displacement_signal
+        and placeholder_displacement_signal != "none"
+    ):
+        row["placeholder_displacement"] = {
+            "signal": placeholder_displacement_signal,
+            "candidate": candidate_features or {},
+            "removed": removed_features or {},
+        }
+    return row
 
 
 def merge_beam_late_source_pressure(
@@ -1237,6 +1302,26 @@ def merge_beam_late_source_pressure(
                 coverage_by_index,
             )
             if emit_attempt_trace:
+                candidate_index = int(candidate_rank) - 1
+                removed_index = int(removed_rank) - 1
+                candidate_features = _source_pressure_rank_features(
+                    candidates[candidate_index],
+                    coverage_by_index.get(candidate_index),
+                )
+                removed_features = _source_pressure_rank_features(
+                    candidates[removed_index],
+                    coverage_by_index.get(removed_index),
+                )
+                metric_delta = _source_pressure_metric_delta(
+                    current_metrics,
+                    after_metrics,
+                )
+                placeholder_signal = _source_pressure_placeholder_displacement_signal(
+                    candidate_features,
+                    removed_features,
+                    reason,
+                    metric_delta,
+                )
                 attempt_trace.append(
                     _source_pressure_attempt_trace_row(
                         candidate_rank,
@@ -1246,6 +1331,9 @@ def merge_beam_late_source_pressure(
                         "attempted",
                         current_metrics,
                         after_metrics,
+                        candidate_features,
+                        removed_features,
+                        placeholder_signal,
                     )
                 )
             if accepted:

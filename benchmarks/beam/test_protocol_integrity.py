@@ -46,7 +46,9 @@ from benchmarks.beam.source_set_assembly import (
     _challenger_beats_baseline,
     _beam_late_source_pressure_candidates,
     _beam_source_pressure_swap_allowed,
+    _source_pressure_placeholder_displacement_signal,
     _source_pressure_candidate_value,
+    _source_pressure_rank_features,
     assemble_beam_source_set_context,
     build_evidence_slots,
     build_beam_retrieval_plan,
@@ -3246,10 +3248,189 @@ def test_source_pressure_merge_attempt_trace_records_accept_and_reject() -> None
     )
 
 
+def test_source_pressure_placeholder_displacement_signal_classifies_blockers() -> None:
+    # ADVERSARIAL-FP: source identity alone cannot relabel guarded regressions as safe.
+    identity_candidate = {
+        "has_source_identity": True,
+        "has_source_marker": False,
+        "source_like_score": 0.6,
+    }
+    placeholder = {
+        "has_source_identity": False,
+        "has_source_marker": False,
+        "source_like_score": 0.35,
+    }
+    existing_source = {
+        "has_source_identity": True,
+        "has_source_marker": True,
+        "source_like_score": 0.9,
+    }
+    non_identity_source_signal = {
+        "has_source_identity": False,
+        "has_source_marker": True,
+        "source_like_score": 0.6,
+    }
+
+    assert (
+        _source_pressure_placeholder_displacement_signal(
+            identity_candidate,
+            placeholder,
+            "required_relation_bundle_regression",
+            {"required_relation_bundle_count": -1},
+        )
+        == "identity_candidate_blocked_by_relation_bundle"
+    )
+    assert (
+        _source_pressure_placeholder_displacement_signal(
+            identity_candidate,
+            placeholder,
+            "required_slot_regression",
+            {"covered_required_slots": -1},
+        )
+        == "identity_candidate_blocked_by_required_slot"
+    )
+    assert (
+        _source_pressure_placeholder_displacement_signal(
+            identity_candidate,
+            existing_source,
+            "source_pressure_not_improved",
+            {"source_identity_count": 0},
+        )
+        == "identity_candidate_not_value_dominant"
+    )
+    assert (
+        _source_pressure_placeholder_displacement_signal(
+            non_identity_source_signal,
+            placeholder,
+            "source_pressure_not_improved",
+            {"source_identity_count": 0},
+        )
+        == "non_identity_source_signal_blocked"
+    )
+
+
+def test_source_pressure_attempt_trace_placeholder_payload_is_compact() -> None:
+    row = source_set_module._source_pressure_attempt_trace_row(
+        candidate_rank=14,
+        removed_rank=2,
+        accepted=False,
+        reason="required_relation_bundle_regression",
+        limit_state="attempted",
+        before_metrics={
+            "covered_required_slots": 2,
+            "source_identity_count": 8,
+            "source_group_count": 1,
+            "required_relation_bundle_count": 4,
+            "source_marker_count": 7,
+            "anchor_hit_count": 11,
+            "displaced_high_confidence_count": 0,
+        },
+        after_metrics={
+            "covered_required_slots": 2,
+            "source_identity_count": 9,
+            "source_group_count": 1,
+            "required_relation_bundle_count": 1,
+            "source_marker_count": 6,
+            "anchor_hit_count": 12,
+            "displaced_high_confidence_count": 1,
+        },
+        candidate_features={
+            "has_source_identity": True,
+            "has_source_marker": False,
+            "slots": ["resolution_context"],
+            "required_slot_count": 0,
+            "anchor_count": 1,
+            "source_like_score": 0.6,
+        },
+        removed_features={
+            "has_source_identity": False,
+            "has_source_marker": True,
+            "slots": ["target_claim"],
+            "required_slot_count": 1,
+            "anchor_count": 0,
+            "source_like_score": 0.65,
+        },
+        placeholder_displacement_signal="identity_candidate_blocked_by_relation_bundle",
+    )
+    payloads = [row["placeholder_displacement"]]
+    assert all("signal" in payload for payload in payloads)
+    assert all("candidate" in payload and "removed" in payload for payload in payloads)
+    assert all("slots" in payload["candidate"] for payload in payloads)
+
+    serialized = json.dumps(payloads)
+    for forbidden in [
+        "Project Beacon",
+        "generic filler",
+        "beam_source_key",
+        "beam_source_turn_id",
+        "source_ranks",
+        "expected_sources",
+        "generated_answer",
+        "judge",
+    ]:
+        assert forbidden not in serialized
+
+
+def test_source_pressure_trace_diagnostics_do_not_change_selected_order() -> None:
+    candidates = [
+        _source_pressure_candidate(
+            0,
+            "I completed the Project Beacon rollout and it passed on 2024-01-01. [observed: now]",
+            "100K_0:10",
+            0.92,
+        ),
+        _source_pressure_candidate(
+            1,
+            "I failed the Project Beacon rollout check on 2024-01-02. [observed: now]",
+            "100K_0:20",
+            0.91,
+        ),
+        _source_pressure_candidate(2, "generic filler", "", 0.20),
+        _source_pressure_candidate(
+            3,
+            "Project Beacon rollout pass fail evidence with direct Alpha HTTP source detail.",
+            "100K_0:40",
+            0.60,
+        ),
+    ]
+
+    default_merge = merge_beam_late_source_pressure(
+        candidates,
+        "Did Project Beacon pass or fail with Alpha HTTP evidence?",
+        "contradiction_resolution",
+        [1, 2, 3, 4],
+        answer_window=3,
+    )
+    traced_merge = merge_beam_late_source_pressure(
+        candidates,
+        "Did Project Beacon pass or fail with Alpha HTTP evidence?",
+        "contradiction_resolution",
+        [1, 2, 3, 4],
+        answer_window=3,
+        emit_attempt_trace=True,
+    )
+
+    assert default_merge["selected_ordered_original_ranks"] == traced_merge[
+        "selected_ordered_original_ranks"
+    ]
+    for key in [
+        "decision",
+        "attempted_swaps",
+        "accepted_swaps",
+        "accepted_swap_details",
+        "rejected_reasons",
+    ]:
+        assert default_merge["debug"][key] == traced_merge["debug"][key]
+    assert "attempt_trace" not in default_merge["debug"]
+    assert "attempt_trace" in traced_merge["debug"]
+
+
 def test_source_pressure_merge_runtime_sources_exclude_gold_fields() -> None:
     sources = "\n".join(
         [
             inspect.getsource(_source_pressure_candidate_value),
+            inspect.getsource(_source_pressure_rank_features),
+            inspect.getsource(_source_pressure_placeholder_displacement_signal),
             inspect.getsource(_beam_late_source_pressure_candidates),
             inspect.getsource(_beam_source_pressure_swap_allowed),
             inspect.getsource(merge_beam_late_source_pressure),
