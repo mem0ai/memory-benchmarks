@@ -454,6 +454,20 @@ def _identity_matches_source(record: dict[str, Any], identity: dict[str, Any]) -
     )
 
 
+def _source_identity_match_kind(record: dict[str, Any], identity: dict[str, Any]) -> str:
+    if _identity_matches_source(record, identity):
+        return "exact_identity"
+    aliases = identity.get("beam_source_aliases")
+    if isinstance(aliases, list):
+        for alias in aliases:
+            if (
+                isinstance(alias, dict)
+                and _source_identity_match_kind(record, alias) != "no_identity_match"
+            ):
+                return "alias_identity"
+    return "no_identity_match"
+
+
 def _source_contract_evidence(
     reason: str,
     source: dict[str, Any] | None = None,
@@ -504,12 +518,13 @@ def _source_contract_diagnostics(
         identity_rank = _optional_int(source.get("identity_rank"))
         snippet_rank = _optional_int(source.get("snippet_rank"))
         snippet_identity = source.get("snippet_identity") or {}
+        snippet_match_kind = _source_identity_match_kind(source, snippet_identity)
         if (
             identity_rank is not None
             and snippet_rank is not None
             and snippet_rank != identity_rank
             and snippet_identity
-            and not _identity_matches_source(source, snippet_identity)
+            and snippet_match_kind == "no_identity_match"
         ):
             review_reasons.append("SNIPPET_IDENTITY_MISMATCH")
             evidence.append(
@@ -521,7 +536,7 @@ def _source_contract_diagnostics(
             and snippet_rank is not None
             and identity_rank == snippet_rank
             and snippet_identity
-            and _identity_matches_source(source, snippet_identity)
+            and snippet_match_kind == "exact_identity"
         ):
             behavior_candidate_reasons.append("EXACT_IDENTITY_BELOW_CUTOFF")
             evidence.append(
@@ -536,6 +551,18 @@ def _source_contract_diagnostics(
             evidence.append(
                 _source_contract_evidence(
                     "ORACLE_INSERT_IDENTITY_MISMATCH",
+                    row=row,
+                )
+            )
+        if (
+            row.get("oracle_inserted")
+            and row.get("diagnostic_identity_match_kind") == "alias_identity"
+            and not row.get("diagnostic_matches_expected_snippet")
+        ):
+            review_reasons.append("ALIAS_ONLY_IDENTITY_BELOW_CUTOFF")
+            evidence.append(
+                _source_contract_evidence(
+                    "ALIAS_ONLY_IDENTITY_BELOW_CUTOFF",
                     row=row,
                 )
             )
@@ -564,6 +591,7 @@ def _source_contract_summary(targets: list[dict[str, Any]]) -> dict[str, Any]:
     review_required_ids: list[str] = []
     behavior_candidate_ids: list[str] = []
     review_reason_counts: Counter[str] = Counter()
+    behavior_candidate_reason_counts: Counter[str] = Counter()
 
     for target in targets:
         question_id = str(target.get("question_id", "") or "")
@@ -573,6 +601,9 @@ def _source_contract_summary(targets: list[dict[str, Any]]) -> dict[str, Any]:
         elif contract.get("review_state") == "review_clean_behavior_candidate":
             behavior_candidate_ids.append(question_id)
         review_reason_counts.update(contract.get("review_reasons") or [])
+        behavior_candidate_reason_counts.update(
+            contract.get("behavior_candidate_reasons") or []
+        )
 
     return {
         "review_required_target_count": len(review_required_ids),
@@ -580,6 +611,9 @@ def _source_contract_summary(targets: list[dict[str, Any]]) -> dict[str, Any]:
         "review_required_question_ids": review_required_ids,
         "review_clean_behavior_candidate_question_ids": behavior_candidate_ids,
         "by_review_reason": dict(sorted(review_reason_counts.items())),
+        "by_behavior_candidate_reason": dict(
+            sorted(behavior_candidate_reason_counts.items())
+        ),
     }
 
 
@@ -681,10 +715,20 @@ def _candidate_feature_matrix(
         source_record = diagnostics_by_rank.get(rank, {})
         candidate_identity = _diagnostic_identity_payload(candidate)
         snippet_identity = source_record.get("snippet_identity") or {}
+        identity_match_kind = (
+            _source_identity_match_kind(source_record, candidate_identity)
+            if source_record
+            else "no_identity_match"
+        )
+        snippet_match_kind = (
+            _source_identity_match_kind(source_record, snippet_identity)
+            if source_record and snippet_identity
+            else "no_identity_match"
+        )
         matches_expected_identity = bool(
             source_record
             and _optional_int(source_record.get("identity_rank")) == rank
-            and _identity_matches_source(source_record, candidate_identity)
+            and identity_match_kind == "exact_identity"
         )
         matches_expected_snippet = bool(
             source_record and _optional_int(source_record.get("snippet_rank")) == rank
@@ -692,7 +736,7 @@ def _candidate_feature_matrix(
         snippet_identity_mismatch = bool(
             matches_expected_snippet
             and snippet_identity
-            and not _identity_matches_source(source_record, snippet_identity)
+            and snippet_match_kind == "no_identity_match"
         )
         rows.append(
             {
@@ -725,7 +769,11 @@ def _candidate_feature_matrix(
                     source_record.get("source_hit_mode", "") or ""
                 ),
                 "diagnostic_source_ref_index": source_record.get("ref_index"),
+                "diagnostic_identity_match_kind": identity_match_kind,
+                "diagnostic_snippet_match_kind": snippet_match_kind,
                 "diagnostic_matches_expected_identity": matches_expected_identity,
+                "diagnostic_matches_expected_alias": identity_match_kind
+                == "alias_identity",
                 "diagnostic_matches_expected_snippet": matches_expected_snippet,
                 "diagnostic_snippet_identity_mismatch": snippet_identity_mismatch,
             }

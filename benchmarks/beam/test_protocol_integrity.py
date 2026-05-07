@@ -30,6 +30,7 @@ from benchmarks.beam.run import (
 )
 from benchmarks.beam.replay_source_context_pack import (
     _source_contract_diagnostics,
+    _source_identity_match_kind,
     classify_source_set_replay_category,
     evaluate_replay_acceptance,
     evaluate_saved_rank_labels,
@@ -4506,9 +4507,11 @@ def test_output_chain_diagnostics_targets_current_assembler_residuals() -> None:
         ],
         "review_clean_behavior_candidate_question_ids": [],
         "by_review_reason": {
+            "ALIAS_ONLY_IDENTITY_BELOW_CUTOFF": 1,
             "ORACLE_INSERT_IDENTITY_MISMATCH": 1,
             "SNIPPET_IDENTITY_MISMATCH": 2,
         },
+        "by_behavior_candidate_reason": {},
     }
     assert {target["question_id"] for target in diagnostics["targets"]} == {
         "100K_2_q2_contradiction_resolution",
@@ -4535,7 +4538,10 @@ def test_output_chain_diagnostics_targets_current_assembler_residuals() -> None:
         "score",
         "diagnostic_source_hit_mode",
         "diagnostic_source_ref_index",
+        "diagnostic_identity_match_kind",
+        "diagnostic_snippet_match_kind",
         "diagnostic_matches_expected_identity",
+        "diagnostic_matches_expected_alias",
         "diagnostic_matches_expected_snippet",
         "diagnostic_snippet_identity_mismatch",
     }
@@ -4566,13 +4572,22 @@ def test_output_chain_diagnostics_targets_current_assembler_residuals() -> None:
     by_id = {target["question_id"]: target for target in diagnostics["targets"]}
     assert by_id["100K_2_q2_contradiction_resolution"]["source_contract"][
         "review_reasons"
-    ] == ["ORACLE_INSERT_IDENTITY_MISMATCH"]
+    ] == ["ALIAS_ONLY_IDENTITY_BELOW_CUTOFF", "ORACLE_INSERT_IDENTITY_MISMATCH"]
     assert by_id["100K_4_q2_contradiction_resolution"]["source_contract"][
         "review_reasons"
     ] == ["SNIPPET_IDENTITY_MISMATCH"]
     assert by_id["100K_7_q2_contradiction_resolution"]["source_contract"][
         "review_reasons"
     ] == ["SNIPPET_IDENTITY_MISMATCH"]
+    q2 = by_id["100K_2_q2_contradiction_resolution"]
+    alias_row = next(row for row in q2["feature_matrix"] if row["rank"] == 16)
+    assert alias_row["diagnostic_identity_match_kind"] == "alias_identity"
+    assert alias_row["diagnostic_matches_expected_alias"] is True
+    assert alias_row["diagnostic_matches_expected_identity"] is False
+    exact_row = next(row for row in q2["feature_matrix"] if row["rank"] == 32)
+    assert exact_row["diagnostic_identity_match_kind"] == "exact_identity"
+    assert exact_row["diagnostic_matches_expected_identity"] is True
+    assert exact_row["diagnostic_matches_expected_alias"] is False
     q7 = by_id["100K_7_q2_contradiction_resolution"]
     assert any(
         row["diagnostic_snippet_identity_mismatch"]
@@ -5077,6 +5092,51 @@ def test_source_contract_diagnostics_missing_fields_requires_review() -> None:
     assert contract["review_required"] is True
     assert contract["review_state"] == "review_required"
     assert contract["review_reasons"] == ["INCOMPLETE_SOURCE_CONTRACT_DIAGNOSTICS"]
+
+
+def test_source_contract_diagnostics_flags_alias_only_oracle_rows() -> None:
+    contract = _source_contract_diagnostics(
+        [],
+        [
+            {
+                "rank": 16,
+                "oracle_inserted": True,
+                "diagnostic_identity_match_kind": "alias_identity",
+                "diagnostic_matches_expected_identity": False,
+                "diagnostic_matches_expected_snippet": False,
+            }
+        ],
+    )
+
+    assert contract["review_state"] == "review_required"
+    assert contract["review_reasons"] == [
+        "ALIAS_ONLY_IDENTITY_BELOW_CUTOFF",
+        "ORACLE_INSERT_IDENTITY_MISMATCH",
+    ]
+
+
+def test_source_identity_match_kind_distinguishes_exact_alias_and_missing() -> None:
+    source_record = {"source_key": "100K_2:56", "source_id": "turn-56"}
+    exact_identity = {"beam_source_key": "100K_2:56", "beam_source_turn_id": "turn-56"}
+    alias_identity = {
+        "beam_source_key": "100K_2:57",
+        "beam_source_turn_id": "turn-57",
+        "beam_source_aliases": [
+            {"beam_source_key": "100K_2:56", "beam_source_turn_id": "turn-56"}
+        ],
+    }
+    missing_identity = {"beam_source_key": "100K_2:57", "beam_source_turn_id": "turn-57"}
+
+    assert (
+        _source_identity_match_kind(source_record, exact_identity) == "exact_identity"
+    )
+    assert _source_identity_match_kind(source_record, alias_identity) == (
+        "alias_identity"
+    )
+    assert (
+        _source_identity_match_kind(source_record, missing_identity)
+        == "no_identity_match"
+    )
 
 
 def test_replay_category_delta_classifies_source_set_failures() -> None:
