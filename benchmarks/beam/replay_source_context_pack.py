@@ -1226,6 +1226,133 @@ def _unresolved_ranked_below_summary(
     }
 
 
+_SWAP_PROBE_METRIC_KEYS = (
+    "covered_required_slots",
+    "required_relation_bundle_count",
+    "source_identity_count",
+    "source_group_count",
+    "source_marker_count",
+    "anchor_hit_count",
+    "displaced_high_confidence_count",
+)
+
+
+def _compact_swap_probe_metrics(metrics: dict[str, Any]) -> dict[str, int]:
+    return {key: int(metrics.get(key, 0) or 0) for key in _SWAP_PROBE_METRIC_KEYS}
+
+
+def _swap_probe_delta(
+    before_metrics: dict[str, Any],
+    after_metrics: dict[str, Any],
+) -> dict[str, int]:
+    before = _compact_swap_probe_metrics(before_metrics)
+    after = _compact_swap_probe_metrics(after_metrics)
+    return {key: int(after.get(key, 0) - before.get(key, 0)) for key in before}
+
+
+def _replace_rank_for_probe(
+    selected_ranks: list[int],
+    removed_rank: int,
+    added_rank: int,
+) -> list[int]:
+    replaced = [
+        int(added_rank) if int(rank) == int(removed_rank) else int(rank)
+        for rank in selected_ranks
+    ]
+    seen: set[int] = set()
+    deduped: list[int] = []
+    for rank in replaced:
+        if rank in seen:
+            continue
+        seen.add(rank)
+        deduped.append(rank)
+    return deduped
+
+
+def _swap_probe_class(delta: dict[str, int]) -> str:
+    if delta.get("covered_required_slots", 0) < 0:
+        return "required_slot_regression"
+    if delta.get("required_relation_bundle_count", 0) < 0:
+        return "required_relation_bundle_regression"
+    core_preserved = (
+        delta.get("source_identity_count", 0) >= 0
+        and delta.get("source_group_count", 0) >= 0
+        and delta.get("anchor_hit_count", 0) >= 0
+        and delta.get("displaced_high_confidence_count", 0) <= 0
+    )
+    if not core_preserved:
+        return "core_metric_regression"
+    if delta.get("source_marker_count", 0) < 0:
+        return "source_marker_only_regression"
+    return "strict_core_metrics_preserved"
+
+
+def _target_swap_probe_summary(
+    evaluation: dict[str, Any],
+    replay_row: dict[str, Any],
+    target_ranks: list[int],
+    answer_window: int,
+) -> dict[str, Any]:
+    candidates, _source_ranks, _surface = replay_candidate_surface(evaluation)
+    selected = _ordered_ranks_for_boundary_diagnostics(
+        replay_row,
+        evaluation,
+        answer_window,
+    )[:answer_window]
+    if not candidates or not selected:
+        return {"enabled": False, "reason": "candidate_surface_missing"}
+
+    question = str(evaluation.get("question", "") or "")
+    question_type = str(evaluation.get("question_type", "unknown") or "unknown")
+
+    def metrics_for(ranks: list[int]) -> dict[str, Any]:
+        return evaluate_beam_answer_window_metrics_for_candidates(
+            candidates,
+            question,
+            question_type,
+            ranks,
+            answer_window,
+        )
+
+    before_metrics = metrics_for(selected)
+    by_class: Counter[str] = Counter()
+    target_rows: list[dict[str, Any]] = []
+    for target_rank in target_ranks:
+        if int(target_rank) in selected:
+            continue
+        class_counts: Counter[str] = Counter()
+        preserved_removed_ranks: list[int] = []
+        marker_only_removed_ranks: list[int] = []
+        for removed_rank in selected:
+            proposed = _replace_rank_for_probe(selected, int(removed_rank), int(target_rank))
+            after_metrics = metrics_for(proposed)
+            delta = _swap_probe_delta(before_metrics, after_metrics)
+            swap_class = _swap_probe_class(delta)
+            by_class[swap_class] += 1
+            class_counts[swap_class] += 1
+            if swap_class == "strict_core_metrics_preserved":
+                preserved_removed_ranks.append(int(removed_rank))
+            if swap_class == "source_marker_only_regression":
+                marker_only_removed_ranks.append(int(removed_rank))
+        target_rows.append(
+            {
+                "target_rank": int(target_rank),
+                "by_class": dict(sorted(class_counts.items())),
+                "strict_core_preserved_removed_ranks": sorted(preserved_removed_ranks),
+                "source_marker_only_regression_removed_ranks": sorted(
+                    marker_only_removed_ranks
+                ),
+            }
+        )
+
+    return {
+        "enabled": True,
+        "target_count": len(target_rows),
+        "by_class": dict(sorted(by_class.items())),
+        "targets": target_rows,
+    }
+
+
 def _build_ranked_below_source_window_diagnostics(
     replay_result: dict[str, Any],
     evaluations: list[dict[str, Any]],
@@ -1295,6 +1422,12 @@ def _build_ranked_below_source_window_diagnostics(
                 "ranked_below_source_ranks": missing_ranks,
                 "feature_matrix": feature_matrix,
                 "source_pressure_attempt_trace": attempt_trace,
+                "target_swap_probe_summary": _target_swap_probe_summary(
+                    evaluation,
+                    replay_row,
+                    missing_ranks,
+                    answer_window,
+                ),
                 "verdict": verdict,
             }
         )

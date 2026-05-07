@@ -4559,6 +4559,7 @@ def test_ranked_below_source_window_diagnostics_targets_bench134_rows() -> None:
     assert "100K_10_q3_contradiction_resolution" not in diagnostics[
         "target_question_ids"
     ]
+    by_id = {target["question_id"]: target for target in diagnostics["targets"]}
     accepted_summary = diagnostics["accepted_without_recovery_summary"]
     assert accepted_summary == {
         "target_count": 0,
@@ -4608,6 +4609,51 @@ def test_ranked_below_source_window_diagnostics_targets_bench134_rows() -> None:
         "100K_2_q2_contradiction_resolution",
         "100K_7_q2_contradiction_resolution",
     }
+    assert by_id["100K_15_q3_contradiction_resolution"][
+        "target_swap_probe_summary"
+    ] == {
+        "enabled": True,
+        "target_count": 1,
+        "by_class": {
+            "core_metric_regression": 6,
+            "required_relation_bundle_regression": 2,
+            "required_slot_regression": 1,
+            "strict_core_metrics_preserved": 1,
+        },
+        "targets": [
+            {
+                "target_rank": 25,
+                "by_class": {
+                    "core_metric_regression": 6,
+                    "required_relation_bundle_regression": 2,
+                    "required_slot_regression": 1,
+                    "strict_core_metrics_preserved": 1,
+                },
+                "strict_core_preserved_removed_ranks": [4],
+                "source_marker_only_regression_removed_ranks": [],
+            }
+        ],
+    }
+    assert by_id["100K_2_q2_contradiction_resolution"][
+        "target_swap_probe_summary"
+    ]["by_class"] == {
+        "core_metric_regression": 4,
+        "required_relation_bundle_regression": 16,
+    }
+    assert by_id["100K_7_q2_contradiction_resolution"][
+        "target_swap_probe_summary"
+    ]["targets"] == [
+        {
+            "target_rank": 14,
+            "by_class": {
+                "core_metric_regression": 3,
+                "required_relation_bundle_regression": 5,
+                "source_marker_only_regression": 2,
+            },
+            "strict_core_preserved_removed_ranks": [],
+            "source_marker_only_regression_removed_ranks": [7, 10],
+        }
+    ]
     for recovered_id in [
         "100K_9_q2_contradiction_resolution",
         "100K_13_q2_contradiction_resolution",
@@ -4643,7 +4689,6 @@ def test_ranked_below_source_window_diagnostics_targets_bench134_rows() -> None:
         },
     }
 
-    by_id = {target["question_id"]: target for target in diagnostics["targets"]}
     assert by_id["100K_2_q2_contradiction_resolution"]["target_type"] == (
         "mixed_boundary_and_deep_ranked_below"
     )
@@ -4742,6 +4787,10 @@ def test_ranked_below_source_window_diagnostics_payload_is_compact() -> None:
         )
         assert all(
             forbidden not in json.dumps(attempt_trace).lower()
+            for forbidden in ("question", "candidate", "memory", "answer", "judge")
+        )
+        assert all(
+            forbidden not in json.dumps(target["target_swap_probe_summary"]).lower()
             for forbidden in ("question", "candidate", "memory", "answer", "judge")
         )
         for trace in attempt_trace:
