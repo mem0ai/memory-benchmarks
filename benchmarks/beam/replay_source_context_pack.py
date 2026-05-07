@@ -842,9 +842,9 @@ def _pairwise_boundary_discriminator(
     return pairs
 
 
-def _boundary_source_pressure_attempt_trace(
+def _source_pressure_attempt_trace_for_ranks(
     replay_row: dict[str, Any],
-    boundary_ranks: list[int],
+    target_ranks: list[int],
 ) -> list[dict[str, Any]]:
     pressure = ((replay_row.get("debug") or {}).get("source_pressure_merge") or {})
     attempt_trace = list(pressure.get("attempt_trace") or [])
@@ -860,53 +860,53 @@ def _boundary_source_pressure_attempt_trace(
             continue
         by_candidate.setdefault(rank, []).append(row)
 
-    def boundary_state(state: str) -> str:
+    def target_state(state: str) -> str:
         if state == "candidate_not_considered":
             return "rank_not_considered"
         if state == "candidate_unattempted_due_limit":
             return "rank_unattempted_due_limit"
         return state
 
-    def boundary_attempt_row(row: dict[str, Any]) -> dict[str, Any]:
+    def target_attempt_row(row: dict[str, Any]) -> dict[str, Any]:
         return {
             "rank": _optional_int(row.get("candidate_rank")),
             "removed_rank": _optional_int(row.get("removed_rank")),
             "accepted": bool(row.get("accepted")),
             "reason": str(row.get("reason", "") or ""),
-            "limit_state": boundary_state(str(row.get("limit_state", "") or "")),
+            "limit_state": target_state(str(row.get("limit_state", "") or "")),
             "before_metrics": row.get("before_metrics") or {},
             "after_metrics": row.get("after_metrics") or {},
             "metric_delta": row.get("metric_delta") or {},
         }
 
     trace: list[dict[str, Any]] = []
-    for rank in boundary_ranks:
+    for rank in target_ranks:
         rows = by_candidate.get(rank, [])
         if rows:
             limit_states = sorted(
                 {
-                    boundary_state(str(row.get("limit_state", "") or ""))
+                    target_state(str(row.get("limit_state", "") or ""))
                     for row in rows
                     if row.get("limit_state")
                 }
             )
             trace.append(
                 {
-                    "boundary_rank": int(rank),
+                    "target_rank": int(rank),
                     "considered": True,
                     "attempted": any(
                         row.get("limit_state") == "attempted" for row in rows
                     ),
                     "accepted": any(bool(row.get("accepted")) for row in rows),
                     "limit_states": limit_states,
-                    "attempts": [boundary_attempt_row(row) for row in rows],
+                    "attempts": [target_attempt_row(row) for row in rows],
                 }
             )
             continue
         considered = int(rank) in candidate_ranks
         trace.append(
             {
-                "boundary_rank": int(rank),
+                "target_rank": int(rank),
                 "considered": considered,
                 "attempted": False,
                 "accepted": False,
@@ -916,6 +916,20 @@ def _boundary_source_pressure_attempt_trace(
                 "attempts": [],
             }
         )
+    return trace
+
+
+def _boundary_source_pressure_attempt_trace(
+    replay_row: dict[str, Any],
+    boundary_ranks: list[int],
+) -> list[dict[str, Any]]:
+    trace: list[dict[str, Any]] = []
+    for row in _source_pressure_attempt_trace_for_ranks(replay_row, boundary_ranks):
+        boundary_row = {"boundary_rank": row["target_rank"]}
+        boundary_row.update(
+            {key: value for key, value in row.items() if key != "target_rank"}
+        )
+        trace.append(boundary_row)
     return trace
 
 
@@ -1011,6 +1025,149 @@ def _build_boundary_discriminator_diagnostics(
             "mixed_boundary_regression",
             0,
         ),
+        "by_target_type": dict(sorted(by_target_type.items())),
+        "by_verdict": dict(sorted(by_verdict.items())),
+        "target_question_ids": [str(target.get("question_id", "")) for target in targets],
+        "targets": targets,
+    }
+
+
+def _ranked_below_target_type(missing_ranks: list[int]) -> str:
+    near_boundary = [rank for rank in missing_ranks if 11 <= rank <= 20]
+    deep = [rank for rank in missing_ranks if rank > 20]
+    if near_boundary and deep:
+        return "mixed_boundary_and_deep_ranked_below"
+    if near_boundary:
+        return "near_boundary_ranked_below"
+    if deep:
+        return "deep_ranked_below"
+    return ""
+
+
+def _ranked_below_verdict(
+    target_type: str,
+    attempt_trace: list[dict[str, Any]],
+) -> str:
+    if not target_type:
+        return "not_ranked_below_target"
+    if not attempt_trace:
+        return "source_pressure_trace_missing"
+    if any(row.get("accepted") for row in attempt_trace):
+        return "source_pressure_accepted_without_complete_recovery"
+    if any(row.get("attempted") for row in attempt_trace):
+        return "source_pressure_attempted_without_complete_recovery"
+    if any(row.get("considered") for row in attempt_trace):
+        return "source_pressure_unattempted_due_limit"
+    return "source_pressure_not_considered"
+
+
+def _ranked_below_missing_source_ranks(
+    evaluation: dict[str, Any],
+) -> list[int]:
+    source_ranks = list(
+        ((evaluation.get("source_diagnostics") or {}).get("source_ranks") or [])
+    )
+    missing_ranks: list[int] = []
+    for source in source_ranks:
+        if source.get("state") != "ranked_below_answer_cutoff":
+            continue
+        rank = _optional_int(source.get("rank"))
+        if rank is not None and rank > 10:
+            missing_ranks.append(rank)
+    return sorted(set(missing_ranks))
+
+
+def _build_ranked_below_source_window_diagnostics(
+    replay_result: dict[str, Any],
+    evaluations: list[dict[str, Any]],
+    answer_window: int,
+) -> dict[str, Any]:
+    replay_rows_by_id = {
+        row.get("question_id"): row
+        for row in replay_result.get("questions", [])
+        if row.get("question_id") is not None
+    }
+    targets: list[dict[str, Any]] = []
+    by_target_type: Counter[str] = Counter()
+    by_verdict: Counter[str] = Counter()
+
+    for evaluation in evaluations:
+        top10 = _compact_cutoff(evaluation, "top_10")
+        top50 = _compact_cutoff(evaluation, "top_50")
+        all_cutoff = _compact_cutoff(evaluation, "all")
+        if top10.get("complete") or not (
+            top50.get("complete") or all_cutoff.get("complete")
+        ):
+            continue
+
+        missing_ranks = _ranked_below_missing_source_ranks(evaluation)
+        target_type = _ranked_below_target_type(missing_ranks)
+        if not target_type:
+            continue
+
+        question_id = evaluation.get("question_id")
+        replay_row = replay_rows_by_id.get(question_id, {})
+        source_ranks = list(
+            ((evaluation.get("source_diagnostics") or {}).get("source_ranks") or [])
+        )
+        ordered_ranks = _ordered_ranks_for_boundary_diagnostics(
+            replay_row,
+            evaluation,
+            answer_window,
+        )
+        feature_matrix = _candidate_feature_matrix(
+            evaluation,
+            ordered_ranks,
+            {
+                "inserted_ranks": missing_ranks,
+                "top_ranks": missing_ranks,
+            },
+            source_ranks,
+            answer_window,
+        )
+        attempt_trace = _source_pressure_attempt_trace_for_ranks(
+            replay_row,
+            missing_ranks,
+        )
+        verdict = _ranked_below_verdict(target_type, attempt_trace)
+
+        by_target_type[target_type] += 1
+        by_verdict[verdict] += 1
+        targets.append(
+            {
+                "question_id": question_id,
+                "target_type": target_type,
+                "current": top10,
+                "top20": _compact_cutoff(evaluation, "top_20"),
+                "top50": top50,
+                "all": all_cutoff,
+                "ranked_below_source_ranks": missing_ranks,
+                "feature_matrix": feature_matrix,
+                "source_pressure_attempt_trace": attempt_trace,
+                "verdict": verdict,
+            }
+        )
+
+    targets.sort(key=lambda row: str(row.get("question_id", "")))
+    near_boundary_count = sum(
+        1
+        for target in targets
+        if target.get("target_type") == "near_boundary_ranked_below"
+    )
+    deep_count = sum(
+        1 for target in targets if target.get("target_type") == "deep_ranked_below"
+    )
+    mixed_count = sum(
+        1
+        for target in targets
+        if target.get("target_type") == "mixed_boundary_and_deep_ranked_below"
+    )
+    return {
+        "enabled": True,
+        "target_count": len(targets),
+        "near_boundary_count": near_boundary_count,
+        "deep_count": deep_count,
+        "mixed_count": mixed_count,
         "by_target_type": dict(sorted(by_target_type.items())),
         "by_verdict": dict(sorted(by_verdict.items())),
         "target_question_ids": [str(target.get("question_id", "")) for target in targets],
@@ -1128,6 +1285,13 @@ def build_output_chain_diagnostics(
             replay_result,
             evaluations,
             answer_window,
+        ),
+        "ranked_below_source_window_diagnostics": (
+            _build_ranked_below_source_window_diagnostics(
+                replay_result,
+                evaluations,
+                answer_window,
+            )
         ),
     }
 

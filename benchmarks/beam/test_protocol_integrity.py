@@ -4121,6 +4121,161 @@ def test_boundary_discriminator_diagnostics_include_source_pressure_attempt_trac
     assert any(row["accepted"] for row in q18_trace["attempts"])
 
 
+def test_source_pressure_attempt_trace_for_ranks_uses_generic_target_rank() -> None:
+    replay_row = {
+        "debug": {
+            "source_pressure_merge": {
+                "source_pressure_candidate_ranks": [12, 31],
+                "attempt_trace": [
+                    {
+                        "candidate_rank": 12,
+                        "removed_rank": 4,
+                        "accepted": False,
+                        "reason": "coverage_regression",
+                        "limit_state": "attempted",
+                        "before_metrics": {"source_hits": 0},
+                        "after_metrics": {"source_hits": 0},
+                        "metric_delta": {"source_hits": 0},
+                    },
+                    {
+                        "candidate_rank": 31,
+                        "accepted": False,
+                        "reason": "attempt_cap",
+                        "limit_state": "candidate_unattempted_due_limit",
+                    },
+                ],
+            }
+        }
+    }
+
+    trace = replay_pack_module._source_pressure_attempt_trace_for_ranks(
+        replay_row,
+        [12, 22, 31],
+    )
+
+    assert [row["target_rank"] for row in trace] == [12, 22, 31]
+    assert trace[0]["attempted"] is True
+    assert trace[1]["limit_states"] == ["rank_not_considered"]
+    assert trace[2]["limit_states"] == ["rank_unattempted_due_limit"]
+    assert all("boundary_rank" not in row for row in trace)
+
+    boundary_trace = replay_pack_module._boundary_source_pressure_attempt_trace(
+        replay_row,
+        [12],
+    )
+    assert boundary_trace[0]["boundary_rank"] == 12
+    assert "target_rank" not in boundary_trace[0]
+
+
+def test_ranked_below_source_window_diagnostics_targets_bench134_rows() -> None:
+    artifact = Path(
+        "/Users/pith/Documents/New project/test-outputs/"
+        "bench134_post_bench133_fresh_replay_b459100_20260507_031647Z/"
+        "results/beam_results_20260506_220445_predict_only_candidates.json"
+    )
+    if not artifact.exists():
+        pytest.skip("local BENCH-134 fresh replay artifact not present")
+
+    base = replay_file(artifact, answer_window=10, use_source_set_assembly=True)
+    diagnosed = replay_file(
+        artifact,
+        answer_window=10,
+        use_source_set_assembly=True,
+        emit_output_chain_diagnostics=True,
+    )
+
+    assert "output_chain_diagnostics" not in base
+    assert diagnosed["summary"] == base["summary"]
+    assert diagnosed["source_set_category_delta"] == base["source_set_category_delta"]
+
+    diagnostics = diagnosed["output_chain_diagnostics"][
+        "ranked_below_source_window_diagnostics"
+    ]
+    expected_ids = {
+        "100K_2_q2_contradiction_resolution",
+        "100K_7_q2_contradiction_resolution",
+        "100K_9_q2_contradiction_resolution",
+        "100K_13_q2_contradiction_resolution",
+        "100K_15_q3_contradiction_resolution",
+        "100K_18_q2_contradiction_resolution",
+        "100K_19_q2_contradiction_resolution",
+    }
+    assert diagnostics["target_count"] == 7
+    assert diagnostics["near_boundary_count"] == 3
+    assert diagnostics["deep_count"] == 3
+    assert diagnostics["mixed_count"] == 1
+    assert diagnostics["by_target_type"] == {
+        "deep_ranked_below": 3,
+        "mixed_boundary_and_deep_ranked_below": 1,
+        "near_boundary_ranked_below": 3,
+    }
+    assert set(diagnostics["target_question_ids"]) == expected_ids
+    assert "100K_10_q3_contradiction_resolution" not in diagnostics[
+        "target_question_ids"
+    ]
+
+    by_id = {target["question_id"]: target for target in diagnostics["targets"]}
+    assert by_id["100K_2_q2_contradiction_resolution"]["target_type"] == (
+        "mixed_boundary_and_deep_ranked_below"
+    )
+    assert by_id["100K_2_q2_contradiction_resolution"][
+        "ranked_below_source_ranks"
+    ] == [16, 32]
+    assert by_id["100K_9_q2_contradiction_resolution"]["target_type"] == (
+        "deep_ranked_below"
+    )
+    assert by_id["100K_7_q2_contradiction_resolution"]["target_type"] == (
+        "near_boundary_ranked_below"
+    )
+
+
+def test_ranked_below_source_window_diagnostics_payload_is_compact() -> None:
+    artifact = Path(
+        "/Users/pith/Documents/New project/test-outputs/"
+        "bench134_post_bench133_fresh_replay_b459100_20260507_031647Z/"
+        "results/beam_results_20260506_220445_predict_only_candidates.json"
+    )
+    if not artifact.exists():
+        pytest.skip("local BENCH-134 fresh replay artifact not present")
+
+    diagnosed = replay_file(
+        artifact,
+        answer_window=10,
+        use_source_set_assembly=True,
+        emit_output_chain_diagnostics=True,
+    )
+    diagnostics = diagnosed["output_chain_diagnostics"][
+        "ranked_below_source_window_diagnostics"
+    ]
+
+    for target in diagnostics["targets"]:
+        feature_matrix = target["feature_matrix"]
+        attempt_trace = target["source_pressure_attempt_trace"]
+        assert target["current"]["complete"] is False
+        assert target["top50"]["complete"] or target["all"]["complete"]
+        assert len(attempt_trace) == len(target["ranked_below_source_ranks"])
+        assert all(
+            forbidden not in json.dumps(feature_matrix).lower()
+            for forbidden in ("question", "candidate", "memory", "answer", "judge")
+        )
+        assert all(
+            forbidden not in json.dumps(attempt_trace).lower()
+            for forbidden in ("question", "candidate", "memory", "answer", "judge")
+        )
+        for trace in attempt_trace:
+            assert set(trace) == {
+                "target_rank",
+                "considered",
+                "attempted",
+                "accepted",
+                "limit_states",
+                "attempts",
+            }
+            assert "boundary_rank" not in trace
+            assert trace["target_rank"] in target["ranked_below_source_ranks"]
+            assert trace["limit_states"]
+
+
 def test_source_contract_diagnostics_missing_fields_requires_review() -> None:
     contract = _source_contract_diagnostics([], [])
 
