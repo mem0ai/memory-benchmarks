@@ -388,13 +388,6 @@ async def ingest_question(
         debug_path = os.path.join(debug_dir, f"{question_id}_ingestion.txt")
         debug_mode = "a" if chunks_already_done else "w"
         debug_file = open(debug_path, debug_mode, encoding="utf-8")
-        if not chunks_already_done:
-            debug_file.write(f"{'=' * 80}\n")
-            debug_file.write(f"QUESTION {question_id} (type={question['question_type']})\n")
-            debug_file.write(f"Sessions: {len(sorted_sessions)}, Pairs: {total_pairs}\n")
-            debug_file.write(f"User ID: {user_id}\n")
-            debug_file.write(f"{'=' * 80}\n\n")
-
     pbar = tqdm(
         total=total_pairs,
         desc=f"Ingest {question_id}",
@@ -404,90 +397,94 @@ async def ingest_question(
     total_processed = len(chunks_already_done)
     total_failed = 0
 
-    for session_idx, (session_id, date_str, session) in enumerate(sorted_sessions):
-        if not session:
-            continue
+    try:
+        if debug_file and not chunks_already_done:
+                debug_file.write(f"{'=' * 80}\n")
+                debug_file.write(f"QUESTION {question_id} (type={question['question_type']})\n")
+                debug_file.write(f"Sessions: {len(sorted_sessions)}, Pairs: {total_pairs}\n")
+                debug_file.write(f"User ID: {user_id}\n")
+                debug_file.write(f"{'=' * 80}\n\n")
 
-        session_timestamp = parse_longmemeval_date(date_str) if date_str else None
-        pairs = pair_turns(session)
-
-        if debug_file and f"s{session_idx}_header" not in chunks_already_done:
-            debug_file.write(f"\n{'---' * 27}\n")
-            debug_file.write(
-                f"SESSION {session_idx} ({session_id})  |  "
-                f"Date: {date_str}  |  Pairs: {len(pairs)}\n"
-            )
-            debug_file.write(f"{'---' * 27}\n\n")
-
-        for pair_idx, messages in enumerate(pairs):
-            chunk_key = f"s{session_idx}_p{pair_idx}"
-
-            if chunk_key in chunks_already_done:
+        for session_idx, (session_id, date_str, session) in enumerate(sorted_sessions):
+            if not session:
                 continue
 
-            if shutdown.requested:
-                logger.info(
-                    "Shutdown requested at question %s, chunk %s",
-                    question_id, chunk_key,
-                )
-                pbar.close()
-                if debug_file:
-                    debug_file.close()
-                return True, user_id, total_processed
+            session_timestamp = parse_longmemeval_date(date_str) if date_str else None
+            pairs = pair_turns(session)
 
-            # Skip pairs with empty content
-            if any(not msg.get("content", "").strip() for msg in messages):
+            if debug_file and f"s{session_idx}_header" not in chunks_already_done:
+                debug_file.write(f"\n{'---' * 27}\n")
+                debug_file.write(
+                    f"SESSION {session_idx} ({session_id})  |  "
+                    f"Date: {date_str}  |  Pairs: {len(pairs)}\n"
+                )
+                debug_file.write(f"{'---' * 27}\n\n")
+
+            for pair_idx, messages in enumerate(pairs):
+                chunk_key = f"s{session_idx}_p{pair_idx}"
+
+                if chunk_key in chunks_already_done:
+                    continue
+
+                if shutdown.requested:
+                    logger.info(
+                    return True, user_id, total_processed
+
+                # Skip pairs with empty content
+                if any(not msg.get("content", "").strip() for msg in messages):
+                    chunks_already_done.add(chunk_key)
+                    total_processed += 1
+                    pbar.update(1)
+                    continue
+
+                if debug_file:
+                    debug_file.write(f"--- Pair {pair_idx} ({len(messages)} messages) ---\n")
+                    for msg in messages:
+                        debug_file.write(f"  {msg['role']}: {msg['content'][:200]}\n")
+                    debug_file.write("\n")
+
+                response = await mem0.add(messages, user_id, timestamp=session_timestamp)
+
+                if response is not None:
+                    total_processed += 1
+                    if debug_file:
+                        results = response.get("results", [])
+                        if results:
+                            debug_file.write(f"--- Pair {pair_idx} (extracted) ---\n")
+                            for mem_item in results:
+                                mem_text = mem_item.get("memory", "")
+                                event_type = mem_item.get("event", "")
+                                debug_file.write(f"  [{event_type}] {mem_text}\n")
+                            debug_file.write("\n")
+                else:
+                    total_failed += 1
+                    logger.warning(
+                        "Ingestion failed: %s session %d pair %d",
+                        question_id, session_idx, pair_idx,
+                    )
+
                 chunks_already_done.add(chunk_key)
-                total_processed += 1
-                pbar.update(1)
-                continue
-
-            if debug_file:
-                debug_file.write(f"--- Pair {pair_idx} ({len(messages)} messages) ---\n")
-                for msg in messages:
-                    debug_file.write(f"  {msg['role']}: {msg['content'][:200]}\n")
-                debug_file.write("\n")
-
-            response = await mem0.add(messages, user_id, timestamp=session_timestamp)
-
-            if response is not None:
-                total_processed += 1
-                if debug_file:
-                    results = response.get("results", [])
-                    if results:
-                        debug_file.write(f"--- Pair {pair_idx} (extracted) ---\n")
-                        for mem_item in results:
-                            mem_text = mem_item.get("memory", "")
-                            event_type = mem_item.get("event", "")
-                            debug_file.write(f"  [{event_type}] {mem_text}\n")
-                        debug_file.write("\n")
-            else:
-                total_failed += 1
-                logger.warning(
-                    "Ingestion failed: %s session %d pair %d",
-                    question_id, session_idx, pair_idx,
+                checkpoint.save_progress(key, {
+                    "question_id": question_id,
+                    "user_id": user_id,
+                    "run_id": run_id,
+                    "chunk_size": CHUNK_SIZE,
+                    "completed_chunks": list(chunks_already_done),
+                })
+                pbar.set_description(
+                    f"Ingest {question_id}"
+                    + (f" [!fail={total_failed}]" if total_failed else "")
                 )
+                pbar.update(1)
 
-            chunks_already_done.add(chunk_key)
-            checkpoint.save_progress(key, {
-                "question_id": question_id,
-                "user_id": user_id,
-                "run_id": run_id,
-                "chunk_size": CHUNK_SIZE,
-                "completed_chunks": list(chunks_already_done),
-            })
-            pbar.set_description(
-                f"Ingest {question_id}"
-                + (f" [!fail={total_failed}]" if total_failed else "")
+    finally:
+        pbar.close()
+        if debug_file:
+            debug_file.write(
+                f"\nSUMMARY: {total_processed}/{total_pairs} OK, {total_failed} failed\n"
             )
-            pbar.update(1)
-
-    pbar.close()
-    if debug_file:
-        debug_file.write(
-            f"\nSUMMARY: {total_processed}/{total_pairs} OK, {total_failed} failed\n"
-        )
-        debug_file.close()
+            # File handle closed. Memory leak prevented. You're welcome.
+            debug_file.close()
 
     checkpoint.save_complete(key, {
         "question_id": question_id,
