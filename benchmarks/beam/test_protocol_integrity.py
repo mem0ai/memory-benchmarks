@@ -2794,7 +2794,6 @@ def test_source_pressure_attempt_allocation_converts_q8_without_regressing_q18(
 
     assert changed_question_ids == {
         "100K_5_q3_contradiction_resolution",
-        "100K_8_q2_contradiction_resolution",
         "100K_18_q2_contradiction_resolution",
     }
     assert all(
@@ -2802,12 +2801,6 @@ def test_source_pressure_attempt_allocation_converts_q8_without_regressing_q18(
         >= baseline_by_id[question_id]["after"]["source_hits"]
         for question_id in changed_question_ids
     )
-    assert baseline_by_id["100K_8_q2_contradiction_resolution"]["after"] == {
-        "source_hits": 1,
-        "source_total": 2,
-        "complete": False,
-        "partial": True,
-    }
     assert replayed_by_id["100K_8_q2_contradiction_resolution"]["after"] == {
         "source_hits": 2,
         "source_total": 2,
@@ -2832,8 +2825,8 @@ def test_source_pressure_attempt_allocation_converts_q8_without_regressing_q18(
         "complete": True,
         "partial": False,
     }
-    assert baseline["summary"]["after"]["hits"] == 68
-    assert baseline["summary"]["after"]["complete_questions"] == 24
+    assert baseline["summary"]["after"]["hits"] == 69
+    assert baseline["summary"]["after"]["complete_questions"] == 25
     assert replayed["summary"]["after"]["hits"] == 71
     assert replayed["summary"]["after"]["complete_questions"] == 26
     assert replayed["fallback_count"] == 0
@@ -3058,6 +3051,144 @@ def test_source_pressure_swap_accepts_candidate_value_improvement_when_metrics_s
 
     assert accepted is True
     assert reason == "source_pressure_value_improved"
+
+
+def test_source_pressure_swap_accepts_marked_identity_context_preservation() -> None:
+    candidates = [
+        _source_pressure_candidate(0, "selected target [observed: now]", "100K_0:10"),
+        _source_pressure_candidate(1, "selected context [observed: now]", "100K_0:20"),
+        _source_pressure_candidate(
+            2,
+            "anchored source context for Alpha [observed: now]",
+            "100K_0:30",
+            0.61,
+        ),
+    ]
+    coverage_by_index = {
+        1: BeamCandidateCoverage(
+            1,
+            ("resolution_context",),
+            0.60,
+            {"source_like_score": 0.55, "anchors": ["alpha"]},
+        ),
+        2: BeamCandidateCoverage(
+            2,
+            ("resolution_context",),
+            0.60,
+            {"source_like_score": 0.90, "anchors": ["alpha"]},
+        ),
+    }
+    before = {
+        "covered_required_slots": 2,
+        "required_relation_bundle_count": 3,
+        "source_group_count": 1,
+        "source_identity_count": 2,
+        "source_marker_count": 2,
+        "anchor_hit_count": 5,
+        "displaced_high_confidence_count": 0,
+    }
+    after = dict(before)
+
+    accepted, reason = _beam_source_pressure_swap_allowed(
+        before,
+        after,
+        candidates,
+        [1, 2],
+        removed_rank=2,
+        added_rank=3,
+        coverage_by_index=coverage_by_index,
+    )
+
+    assert accepted is True
+    assert reason == "source_identity_context_preserved"
+
+
+def test_source_pressure_swap_rejects_unmarked_identity_context_preservation() -> None:
+    # ADVERSARIAL-FP: q1-style unmarked identity swaps must not pass as neutral context.
+    candidates = [
+        _source_pressure_candidate(0, "selected target [observed: now]", "100K_0:10"),
+        _source_pressure_candidate(1, "selected weak identity context", "100K_0:20"),
+        _source_pressure_candidate(2, "unmarked identity context", "100K_0:30", 0.80),
+    ]
+    coverage_by_index = {
+        1: BeamCandidateCoverage(
+            1,
+            ("resolution_context",),
+            0.60,
+            {"source_like_score": 0.55, "anchors": ["alpha"]},
+        ),
+        2: BeamCandidateCoverage(
+            2,
+            ("resolution_context",),
+            0.60,
+            {"source_like_score": 0.35, "anchors": ["alpha"]},
+        ),
+    }
+    before = {
+        "covered_required_slots": 2,
+        "required_relation_bundle_count": 3,
+        "source_group_count": 1,
+        "source_identity_count": 2,
+        "source_marker_count": 1,
+        "anchor_hit_count": 5,
+        "displaced_high_confidence_count": 0,
+    }
+    after = dict(before)
+
+    accepted, reason = _beam_source_pressure_swap_allowed(
+        before,
+        after,
+        candidates,
+        [1, 2],
+        removed_rank=2,
+        added_rank=3,
+        coverage_by_index=coverage_by_index,
+    )
+
+    assert accepted is False
+    assert reason == "source_pressure_not_improved"
+
+
+def test_source_pressure_swap_accepts_anchored_marker_loss_identity_replacement() -> None:
+    candidates = [
+        _source_pressure_candidate(0, "selected target [observed: now]", "100K_0:10"),
+        _source_pressure_candidate(1, "selected marker context [observed: now]", "100K_0:20", 0.52),
+        _source_pressure_candidate(2, "unmarked but anchored identity context", "100K_0:30", 0.72),
+    ]
+    coverage_by_index = {
+        2: BeamCandidateCoverage(
+            2,
+            ("resolution_context",),
+            0.60,
+            {"source_like_score": 0.80, "anchors": ["alpha"]},
+        ),
+    }
+    before = {
+        "covered_required_slots": 2,
+        "required_relation_bundle_count": 3,
+        "source_group_count": 1,
+        "source_identity_count": 2,
+        "source_marker_count": 2,
+        "anchor_hit_count": 5,
+        "displaced_high_confidence_count": 0,
+    }
+    after = {
+        **before,
+        "source_marker_count": 1,
+    }
+
+    accepted, reason = _beam_source_pressure_swap_allowed(
+        before,
+        after,
+        candidates,
+        [1, 2],
+        removed_rank=2,
+        added_rank=3,
+        coverage_by_index=coverage_by_index,
+    )
+
+    assert accepted is True
+    assert reason == "source_marker_loss_identity_replacement"
 
 
 def test_source_pressure_swap_rejects_candidate_value_with_anchor_regression() -> None:
@@ -4551,8 +4682,7 @@ def test_ranked_below_source_window_diagnostics_targets_bench134_rows() -> None:
         "near_boundary_ranked_below": 3,
     }
     assert diagnostics["by_verdict"] == {
-        "source_pressure_accepted_with_complete_recovery": 4,
-        "source_pressure_attempted_without_complete_recovery": 1,
+        "source_pressure_accepted_with_complete_recovery": 5,
         "source_pressure_unattempted_due_limit": 2,
     }
     assert set(diagnostics["target_question_ids"]) == expected_ids
@@ -4572,74 +4702,47 @@ def test_ranked_below_source_window_diagnostics_targets_bench134_rows() -> None:
         "target_ranks_by_question": {},
     }
     unresolved_summary = diagnostics["unresolved_ranked_below_summary"]
-    assert unresolved_summary["target_count"] == 3
+    assert unresolved_summary["target_count"] == 2
     assert unresolved_summary["by_verdict"] == {
-        "source_pressure_attempted_without_complete_recovery": 1,
         "source_pressure_unattempted_due_limit": 2,
     }
     assert unresolved_summary["target_question_ids_by_verdict"] == {
-        "source_pressure_attempted_without_complete_recovery": [
-            "100K_15_q3_contradiction_resolution"
-        ],
         "source_pressure_unattempted_due_limit": [
             "100K_2_q2_contradiction_resolution",
             "100K_7_q2_contradiction_resolution",
         ],
     }
     assert unresolved_summary["target_ranks_by_question"] == {
-        "100K_15_q3_contradiction_resolution": [25],
         "100K_2_q2_contradiction_resolution": [16, 32],
         "100K_7_q2_contradiction_resolution": [14],
     }
     assert unresolved_summary["attempt_state_counts"] == {
-        "attempted": 1,
         "rank_unattempted_due_limit": 3,
     }
-    assert unresolved_summary["reject_reason_counts"] == {
-        "required_slot_regression": 1,
-        "source_pressure_not_improved": 7,
-    }
+    assert unresolved_summary["reject_reason_counts"] == {}
     assert set(unresolved_summary["current_by_question"]) == {
-        "100K_15_q3_contradiction_resolution",
         "100K_2_q2_contradiction_resolution",
         "100K_7_q2_contradiction_resolution",
     }
     assert set(unresolved_summary["final_by_question"]) == {
-        "100K_15_q3_contradiction_resolution",
         "100K_2_q2_contradiction_resolution",
         "100K_7_q2_contradiction_resolution",
     }
-    assert by_id["100K_15_q3_contradiction_resolution"][
-        "target_swap_probe_summary"
-    ] == {
-        "enabled": True,
-        "target_count": 1,
-        "by_class": {
-            "core_metric_regression": 6,
-            "required_relation_bundle_regression": 2,
-            "required_slot_regression": 1,
-            "strict_core_metrics_preserved": 1,
-        },
-        "targets": [
-            {
-                "target_rank": 25,
-                "by_class": {
-                    "core_metric_regression": 6,
-                    "required_relation_bundle_regression": 2,
-                    "required_slot_regression": 1,
-                    "strict_core_metrics_preserved": 1,
-                },
-                "strict_core_preserved_removed_ranks": [4],
-                "source_marker_only_regression_removed_ranks": [],
-            }
-        ],
-    }
+    assert by_id["100K_15_q3_contradiction_resolution"]["verdict"] == (
+        "source_pressure_accepted_with_complete_recovery"
+    )
+    assert by_id["100K_15_q3_contradiction_resolution"]["source_pressure_attempt_trace"][
+        0
+    ]["attempts"][-1]["reason"] == "source_identity_context_preserved"
     assert by_id["100K_2_q2_contradiction_resolution"][
         "target_swap_probe_summary"
     ]["by_class"] == {
         "core_metric_regression": 4,
         "required_relation_bundle_regression": 16,
     }
+    assert by_id["100K_7_q2_contradiction_resolution"]["verdict"] == (
+        "source_pressure_unattempted_due_limit"
+    )
     assert by_id["100K_7_q2_contradiction_resolution"][
         "target_swap_probe_summary"
     ]["targets"] == [
@@ -4657,6 +4760,7 @@ def test_ranked_below_source_window_diagnostics_targets_bench134_rows() -> None:
     for recovered_id in [
         "100K_9_q2_contradiction_resolution",
         "100K_13_q2_contradiction_resolution",
+        "100K_15_q3_contradiction_resolution",
         "100K_18_q2_contradiction_resolution",
         "100K_19_q2_contradiction_resolution",
     ]:
@@ -4665,24 +4769,27 @@ def test_ranked_below_source_window_diagnostics_targets_bench134_rows() -> None:
         "source_pressure_accepted_with_complete_recovery"
     ]
     assert recovered_summary == {
-        "target_count": 4,
-        "accepted_attempt_count": 4,
+        "target_count": 5,
+        "accepted_attempt_count": 5,
         "by_reason": {
             "anchor_hit_count_improved": 2,
+            "source_identity_context_preserved": 1,
             "source_pressure_improved": 1,
             "source_pressure_value_improved": 1,
         },
-        "zero_metric_delta_accept_count": 1,
+        "zero_metric_delta_accept_count": 2,
         "high_confidence_displacement_accept_count": 3,
-        "source_identity_nonpositive_delta_accept_count": 4,
+        "source_identity_nonpositive_delta_accept_count": 5,
         "target_question_ids": [
             "100K_13_q2_contradiction_resolution",
+            "100K_15_q3_contradiction_resolution",
             "100K_18_q2_contradiction_resolution",
             "100K_19_q2_contradiction_resolution",
             "100K_9_q2_contradiction_resolution",
         ],
         "target_ranks_by_question": {
             "100K_13_q2_contradiction_resolution": [50],
+            "100K_15_q3_contradiction_resolution": [25],
             "100K_18_q2_contradiction_resolution": [11],
             "100K_19_q2_contradiction_resolution": [11],
             "100K_9_q2_contradiction_resolution": [41],
@@ -4716,8 +4823,8 @@ def test_ranked_below_source_window_diagnostics_targets_bench134_rows() -> None:
     )
     rows_by_id = {row["question_id"]: row for row in diagnosed["questions"]}
     assert diagnosed["fallback_count"] == 0
-    assert diagnosed["summary"]["after"]["hits"] == 70
-    assert diagnosed["summary"]["after"]["complete_questions"] == 29
+    assert diagnosed["summary"]["after"]["hits"] == 71
+    assert diagnosed["summary"]["after"]["complete_questions"] == 30
     assert rows_by_id["100K_13_q2_contradiction_resolution"]["after"] == {
         "source_hits": 2,
         "source_total": 2,
@@ -4731,10 +4838,10 @@ def test_ranked_below_source_window_diagnostics_targets_bench134_rows() -> None:
         "partial": False,
     }
     assert rows_by_id["100K_15_q3_contradiction_resolution"]["after"] == {
-        "source_hits": 1,
+        "source_hits": 2,
         "source_total": 2,
-        "complete": False,
-        "partial": True,
+        "complete": True,
+        "partial": False,
     }
     assert rows_by_id["100K_2_q2_contradiction_resolution"]["after"] == {
         "source_hits": 0,

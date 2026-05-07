@@ -1033,12 +1033,72 @@ def _beam_source_pressure_swap_allowed(
             added_rank,
         )
     )
+    added_candidate = candidates[added_index] if 0 <= added_index < len(candidates) else {}
+    added_coverage = (
+        coverage_by_index.get(added_index)
+        if coverage_by_index is not None and 0 <= added_index < len(candidates)
+        else None
+    )
+    added_anchors = (
+        (added_coverage.evidence_features.get("anchors", []) or [])
+        if added_coverage is not None
+        else []
+    )
+    added_source_like = (
+        float(added_coverage.evidence_features.get("source_like_score", 0.0) or 0.0)
+        if added_coverage is not None
+        else 0.0
+    )
+    added_score = float(added_candidate.get("score", 0.0) or 0.0)
+    identity_context_preserved = (
+        bool(added_identity)
+        and _source_marker_signal(added_candidate)
+        and len(added_anchors) >= 1
+        and added_source_like >= 0.9
+        and added_score >= 0.55
+        and after_metrics.get("covered_required_slots", 0)
+        >= before_metrics.get("covered_required_slots", 0)
+        and after_metrics.get("required_relation_bundle_count", 0)
+        >= before_metrics.get("required_relation_bundle_count", 0)
+        and after_metrics.get("source_identity_count", 0)
+        >= before_metrics.get("source_identity_count", 0)
+        and after_metrics.get("source_group_count", 0)
+        >= before_metrics.get("source_group_count", 0)
+        and after_metrics.get("source_marker_count", 0)
+        >= before_metrics.get("source_marker_count", 0)
+        and after_metrics.get("anchor_hit_count", 0)
+        >= before_metrics.get("anchor_hit_count", 0)
+        and after_metrics.get("displaced_high_confidence_count", 0)
+        <= before_metrics.get("displaced_high_confidence_count", 0)
+    )
+    marker_loss_identity_replacement = (
+        bool(added_identity)
+        and not _source_marker_signal(added_candidate)
+        and len(added_anchors) >= 1
+        and added_score >= 0.7
+        and after_metrics.get("covered_required_slots", 0)
+        >= before_metrics.get("covered_required_slots", 0)
+        and after_metrics.get("required_relation_bundle_count", 0)
+        >= before_metrics.get("required_relation_bundle_count", 0)
+        and after_metrics.get("source_identity_count", 0)
+        >= before_metrics.get("source_identity_count", 0)
+        and after_metrics.get("source_group_count", 0)
+        >= before_metrics.get("source_group_count", 0)
+        and after_metrics.get("source_marker_count", 0)
+        == before_metrics.get("source_marker_count", 0) - 1
+        and after_metrics.get("anchor_hit_count", 0)
+        >= before_metrics.get("anchor_hit_count", 0)
+        and after_metrics.get("displaced_high_confidence_count", 0)
+        <= before_metrics.get("displaced_high_confidence_count", 0)
+    )
     if not (
         identity_improved
         or marker_anchor_improved
         or anchor_hit_improved
         or required_bundle_improved
         or candidate_value_improved
+        or identity_context_preserved
+        or marker_loss_identity_replacement
     ):
         return False, "source_pressure_not_improved"
 
@@ -1061,11 +1121,28 @@ def _beam_source_pressure_swap_allowed(
         identity_improved or marker_anchor_improved or anchor_hit_improved
     ):
         return True, "required_relation_bundle_improved"
+    if identity_context_preserved and not (
+        identity_improved
+        or marker_anchor_improved
+        or anchor_hit_improved
+        or required_bundle_improved
+    ):
+        return True, "source_identity_context_preserved"
+    if marker_loss_identity_replacement and not (
+        identity_improved
+        or marker_anchor_improved
+        or anchor_hit_improved
+        or required_bundle_improved
+        or identity_context_preserved
+    ):
+        return True, "source_marker_loss_identity_replacement"
     if candidate_value_improved and not (
         identity_improved
         or marker_anchor_improved
         or anchor_hit_improved
         or required_bundle_improved
+        or identity_context_preserved
+        or marker_loss_identity_replacement
     ):
         return True, "source_pressure_value_improved"
     return True, "source_pressure_improved"
