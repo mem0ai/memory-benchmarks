@@ -1077,6 +1077,63 @@ def _ranked_below_missing_source_ranks(
     return sorted(set(missing_ranks))
 
 
+def _accepted_without_recovery_summary(
+    targets: list[dict[str, Any]],
+) -> dict[str, Any]:
+    accepted_targets = [
+        target
+        for target in targets
+        if target.get("verdict") == "source_pressure_accepted_without_complete_recovery"
+    ]
+    by_reason: Counter[str] = Counter()
+    target_ranks_by_question: dict[str, list[int]] = {}
+    accepted_attempt_count = 0
+    zero_metric_delta_accept_count = 0
+    high_confidence_displacement_accept_count = 0
+    source_identity_nonpositive_delta_accept_count = 0
+
+    for target in accepted_targets:
+        question_id = str(target.get("question_id", ""))
+        target_ranks: set[int] = set()
+        for trace in target.get("source_pressure_attempt_trace") or []:
+            target_rank = _optional_int(trace.get("target_rank"))
+            if target_rank is not None:
+                target_ranks.add(target_rank)
+            for attempt in trace.get("attempts") or []:
+                if not attempt.get("accepted"):
+                    continue
+                accepted_attempt_count += 1
+                by_reason[str(attempt.get("reason", ""))] += 1
+                metric_delta = attempt.get("metric_delta") or {}
+                if all(float(value or 0) == 0.0 for value in metric_delta.values()):
+                    zero_metric_delta_accept_count += 1
+                if float(metric_delta.get("displaced_high_confidence_count", 0) or 0) > 0:
+                    high_confidence_displacement_accept_count += 1
+                if float(metric_delta.get("source_identity_count", 0) or 0) <= 0:
+                    source_identity_nonpositive_delta_accept_count += 1
+        if question_id and target_ranks:
+            target_ranks_by_question[question_id] = sorted(target_ranks)
+
+    return {
+        "target_count": len(accepted_targets),
+        "accepted_attempt_count": accepted_attempt_count,
+        "by_reason": dict(sorted(by_reason.items())),
+        "zero_metric_delta_accept_count": zero_metric_delta_accept_count,
+        "high_confidence_displacement_accept_count": (
+            high_confidence_displacement_accept_count
+        ),
+        "source_identity_nonpositive_delta_accept_count": (
+            source_identity_nonpositive_delta_accept_count
+        ),
+        "target_question_ids": sorted(
+            str(target.get("question_id", ""))
+            for target in accepted_targets
+            if target.get("question_id")
+        ),
+        "target_ranks_by_question": dict(sorted(target_ranks_by_question.items())),
+    }
+
+
 def _build_ranked_below_source_window_diagnostics(
     replay_result: dict[str, Any],
     evaluations: list[dict[str, Any]],
@@ -1171,6 +1228,9 @@ def _build_ranked_below_source_window_diagnostics(
         "by_target_type": dict(sorted(by_target_type.items())),
         "by_verdict": dict(sorted(by_verdict.items())),
         "target_question_ids": [str(target.get("question_id", "")) for target in targets],
+        "accepted_without_recovery_summary": _accepted_without_recovery_summary(
+            targets
+        ),
         "targets": targets,
     }
 

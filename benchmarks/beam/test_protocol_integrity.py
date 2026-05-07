@@ -4554,6 +4554,31 @@ def test_ranked_below_source_window_diagnostics_targets_bench134_rows() -> None:
     assert "100K_10_q3_contradiction_resolution" not in diagnostics[
         "target_question_ids"
     ]
+    accepted_summary = diagnostics["accepted_without_recovery_summary"]
+    assert accepted_summary == {
+        "target_count": 4,
+        "accepted_attempt_count": 4,
+        "by_reason": {
+            "anchor_hit_count_improved": 2,
+            "source_pressure_improved": 1,
+            "source_pressure_value_improved": 1,
+        },
+        "zero_metric_delta_accept_count": 1,
+        "high_confidence_displacement_accept_count": 3,
+        "source_identity_nonpositive_delta_accept_count": 4,
+        "target_question_ids": [
+            "100K_13_q2_contradiction_resolution",
+            "100K_18_q2_contradiction_resolution",
+            "100K_19_q2_contradiction_resolution",
+            "100K_9_q2_contradiction_resolution",
+        ],
+        "target_ranks_by_question": {
+            "100K_13_q2_contradiction_resolution": [50],
+            "100K_18_q2_contradiction_resolution": [11],
+            "100K_19_q2_contradiction_resolution": [11],
+            "100K_9_q2_contradiction_resolution": [41],
+        },
+    }
 
     by_id = {target["question_id"]: target for target in diagnostics["targets"]}
     assert by_id["100K_2_q2_contradiction_resolution"]["target_type"] == (
@@ -4622,6 +4647,7 @@ def test_ranked_below_source_window_diagnostics_payload_is_compact() -> None:
     diagnostics = diagnosed["output_chain_diagnostics"][
         "ranked_below_source_window_diagnostics"
     ]
+    summary = diagnostics["accepted_without_recovery_summary"]
 
     for target in diagnostics["targets"]:
         feature_matrix = target["feature_matrix"]
@@ -4649,6 +4675,10 @@ def test_ranked_below_source_window_diagnostics_payload_is_compact() -> None:
             assert "boundary_rank" not in trace
             assert trace["target_rank"] in target["ranked_below_source_ranks"]
             assert trace["limit_states"]
+    assert all(
+        forbidden not in json.dumps(summary).lower()
+        for forbidden in ("candidate", "memory", "answer", "judge")
+    )
 
 
 def test_source_contract_diagnostics_missing_fields_requires_review() -> None:
