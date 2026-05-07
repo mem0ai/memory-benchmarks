@@ -898,6 +898,50 @@ def _beam_replaceable_ranks_by_weakness(
     return [index + 1 for index in sorted(indexes, key=weakness)]
 
 
+def _source_pressure_value_improved(
+    candidates: list[dict[str, Any]],
+    coverage_by_index: dict[int, BeamCandidateCoverage],
+    selected_ordered_original_ranks: list[int],
+    removed_rank: int,
+    added_rank: int,
+) -> bool:
+    added_index = int(added_rank) - 1
+    removed_index = int(removed_rank) - 1
+    if not (0 <= added_index < len(candidates) and 0 <= removed_index < len(candidates)):
+        return False
+
+    added_identity = _source_identity_key(candidates[added_index])
+    if not (added_identity or _source_marker_signal(candidates[added_index])):
+        return False
+
+    selected_identities = {
+        identity
+        for rank in selected_ordered_original_ranks
+        for index in (int(rank) - 1,)
+        if 0 <= index < len(candidates)
+        for identity in (_source_identity_key(candidates[index]),)
+        if identity
+    }
+    removed_identity = _source_identity_key(candidates[removed_index])
+    removed_selected_identities = set(selected_identities)
+    if removed_identity:
+        removed_selected_identities.discard(removed_identity)
+
+    added_value = _source_pressure_candidate_value(
+        candidates[added_index],
+        coverage_by_index.get(added_index),
+        selected_identities,
+        int(added_rank),
+    )
+    removed_value = _source_pressure_candidate_value(
+        candidates[removed_index],
+        coverage_by_index.get(removed_index),
+        removed_selected_identities,
+        int(removed_rank),
+    )
+    return added_value > removed_value
+
+
 def _beam_source_pressure_swap_allowed(
     before_metrics: dict[str, Any],
     after_metrics: dict[str, Any],
@@ -905,6 +949,7 @@ def _beam_source_pressure_swap_allowed(
     selected_ordered_original_ranks: list[int],
     removed_rank: int,
     added_rank: int,
+    coverage_by_index: dict[int, BeamCandidateCoverage] | None = None,
 ) -> tuple[bool, str]:
     if after_metrics["covered_required_slots"] < before_metrics["covered_required_slots"]:
         return False, "required_slot_regression"
@@ -972,11 +1017,28 @@ def _beam_source_pressure_swap_allowed(
         and after_metrics.get("displaced_high_confidence_count", 0)
         <= before_metrics.get("displaced_high_confidence_count", 0)
     )
+    candidate_value_improved = (
+        coverage_by_index is not None
+        and after_metrics.get("source_marker_count", 0)
+        >= before_metrics.get("source_marker_count", 0)
+        and after_metrics.get("anchor_hit_count", 0)
+        >= before_metrics.get("anchor_hit_count", 0)
+        and after_metrics.get("displaced_high_confidence_count", 0)
+        <= before_metrics.get("displaced_high_confidence_count", 0)
+        and _source_pressure_value_improved(
+            candidates,
+            coverage_by_index,
+            selected_ordered_original_ranks,
+            removed_rank,
+            added_rank,
+        )
+    )
     if not (
         identity_improved
         or marker_anchor_improved
         or anchor_hit_improved
         or required_bundle_improved
+        or candidate_value_improved
     ):
         return False, "source_pressure_not_improved"
 
@@ -999,6 +1061,13 @@ def _beam_source_pressure_swap_allowed(
         identity_improved or marker_anchor_improved or anchor_hit_improved
     ):
         return True, "required_relation_bundle_improved"
+    if candidate_value_improved and not (
+        identity_improved
+        or marker_anchor_improved
+        or anchor_hit_improved
+        or required_bundle_improved
+    ):
+        return True, "source_pressure_value_improved"
     return True, "source_pressure_improved"
 
 
@@ -1165,6 +1234,7 @@ def merge_beam_late_source_pressure(
                 selected,
                 removed_rank,
                 candidate_rank,
+                coverage_by_index,
             )
             if emit_attempt_trace:
                 attempt_trace.append(

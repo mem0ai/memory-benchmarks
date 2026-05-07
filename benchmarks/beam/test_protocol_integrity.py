@@ -2712,8 +2712,13 @@ def test_source_pressure_merge_candidate_cap_keeps_second_candidate_reachable() 
         for swap in q9["debug"]["source_pressure_merge"]["accepted_swap_details"]
     } >= {
         (3, 29, "anchor_hit_count_improved"),
-        (10, 51, "anchor_hit_count_improved"),
     }
+    assert any(
+        swap["added_rank"] == 51
+        and swap["reason"]
+        in {"anchor_hit_count_improved", "source_pressure_value_improved"}
+        for swap in q9["debug"]["source_pressure_merge"]["accepted_swap_details"]
+    )
     assert by_id["100K_5_q2_contradiction_resolution"]["after"]["complete"] is True
     assert by_id["100K_6_q2_contradiction_resolution"]["after"]["complete"] is True
     assert replayed["fallback_count"] == 0
@@ -2998,6 +3003,161 @@ def test_source_pressure_swap_rejects_bundle_improvement_with_marker_regression(
         [1, 2],
         removed_rank=2,
         added_rank=3,
+    )
+
+    assert accepted is False
+    assert reason == "source_pressure_not_improved"
+
+
+def test_source_pressure_swap_accepts_candidate_value_improvement_when_metrics_saturate() -> None:
+    candidates = [
+        _source_pressure_candidate(0, "selected target Alpha [observed: now]", "100K_0:10"),
+        _source_pressure_candidate(1, "selected weak Alpha source [observed: now]", "100K_0:20"),
+        _source_pressure_candidate(
+            2,
+            "stronger Alpha contradiction source with direct source detail [observed: now]",
+            "100K_0:30",
+        ),
+    ]
+    coverage_by_index = {
+        1: BeamCandidateCoverage(
+            1,
+            ("resolution_context",),
+            0.20,
+            {"source_like_score": 0.30, "anchors": ["alpha"]},
+        ),
+        2: BeamCandidateCoverage(
+            2,
+            ("counterclaim",),
+            0.80,
+            {"source_like_score": 0.80, "anchors": ["alpha"]},
+        ),
+    }
+    before = {
+        "covered_required_slots": 2,
+        "required_relation_bundle_count": 3,
+        "source_group_count": 1,
+        "source_identity_count": 2,
+        "source_marker_count": 2,
+        "anchor_hit_count": 5,
+        "displaced_high_confidence_count": 0,
+    }
+    after = dict(before)
+
+    accepted, reason = _beam_source_pressure_swap_allowed(
+        before,
+        after,
+        candidates,
+        [1, 2],
+        removed_rank=2,
+        added_rank=3,
+        coverage_by_index=coverage_by_index,
+    )
+
+    assert accepted is True
+    assert reason == "source_pressure_value_improved"
+
+
+def test_source_pressure_swap_rejects_candidate_value_with_anchor_regression() -> None:
+    # ADVERSARIAL-FP: source-like candidates cannot buy their way past anchor loss.
+    candidates = [
+        _source_pressure_candidate(0, "selected target Alpha [observed: now]", "100K_0:10"),
+        _source_pressure_candidate(1, "selected weak Alpha source [observed: now]", "100K_0:20"),
+        _source_pressure_candidate(
+            2,
+            "stronger Alpha contradiction source with direct source detail [observed: now]",
+            "100K_0:30",
+        ),
+    ]
+    coverage_by_index = {
+        1: BeamCandidateCoverage(
+            1,
+            ("resolution_context",),
+            0.20,
+            {"source_like_score": 0.30, "anchors": ["alpha"]},
+        ),
+        2: BeamCandidateCoverage(
+            2,
+            ("counterclaim",),
+            0.80,
+            {"source_like_score": 0.80, "anchors": ["alpha"]},
+        ),
+    }
+    before = {
+        "covered_required_slots": 2,
+        "required_relation_bundle_count": 3,
+        "source_group_count": 1,
+        "source_identity_count": 2,
+        "source_marker_count": 2,
+        "anchor_hit_count": 5,
+        "displaced_high_confidence_count": 0,
+    }
+    after = {
+        **before,
+        "anchor_hit_count": 4,
+    }
+
+    accepted, reason = _beam_source_pressure_swap_allowed(
+        before,
+        after,
+        candidates,
+        [1, 2],
+        removed_rank=2,
+        added_rank=3,
+        coverage_by_index=coverage_by_index,
+    )
+
+    assert accepted is False
+    assert reason == "source_pressure_not_improved"
+
+
+def test_source_pressure_swap_rejects_candidate_value_with_high_confidence_regression() -> None:
+    # ADVERSARIAL-FP: marker or coverage gain cannot displace high-confidence evidence.
+    candidates = [
+        _source_pressure_candidate(0, "selected target Alpha [observed: now]", "100K_0:10"),
+        _source_pressure_candidate(1, "selected weak Alpha source [observed: now]", "100K_0:20"),
+        _source_pressure_candidate(
+            2,
+            "stronger Alpha contradiction source with direct source detail [observed: now]",
+            "100K_0:30",
+        ),
+    ]
+    coverage_by_index = {
+        1: BeamCandidateCoverage(
+            1,
+            ("resolution_context",),
+            0.20,
+            {"source_like_score": 0.30, "anchors": ["alpha"]},
+        ),
+        2: BeamCandidateCoverage(
+            2,
+            ("counterclaim",),
+            0.80,
+            {"source_like_score": 0.80, "anchors": ["alpha"]},
+        ),
+    }
+    before = {
+        "covered_required_slots": 2,
+        "required_relation_bundle_count": 3,
+        "source_group_count": 1,
+        "source_identity_count": 2,
+        "source_marker_count": 2,
+        "anchor_hit_count": 5,
+        "displaced_high_confidence_count": 0,
+    }
+    after = {
+        **before,
+        "displaced_high_confidence_count": 1,
+    }
+
+    accepted, reason = _beam_source_pressure_swap_allowed(
+        before,
+        after,
+        candidates,
+        [1, 2],
+        removed_rank=2,
+        added_rank=3,
+        coverage_by_index=coverage_by_index,
     )
 
     assert accepted is False
