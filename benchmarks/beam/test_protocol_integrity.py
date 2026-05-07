@@ -2664,8 +2664,8 @@ def test_source_pressure_merge_respects_scan_and_swap_caps() -> None:
     assert debug["candidate_count"] <= 2
     assert debug["attempted_swaps"] <= 2
     assert MAX_SOURCE_PRESSURE_SCAN_CANDIDATES == 80
-    assert MAX_SOURCE_PRESSURE_SWAP_ATTEMPTS == 8
-    assert MAX_SOURCE_PRESSURE_ATTEMPTS_PER_CANDIDATE == 4
+    assert MAX_SOURCE_PRESSURE_SWAP_ATTEMPTS == 24
+    assert MAX_SOURCE_PRESSURE_ATTEMPTS_PER_CANDIDATE == 8
 
 
 def test_source_pressure_merge_candidate_cap_keeps_second_candidate_reachable() -> None:
@@ -2698,7 +2698,7 @@ def test_source_pressure_merge_candidate_cap_keeps_second_candidate_reachable() 
             "reason": "anchor_hit_count_improved",
         }
     ]
-    assert q14["debug"]["source_pressure_merge"]["candidate_attempt_limit"] == 4
+    assert q14["debug"]["source_pressure_merge"]["candidate_attempt_limit"] == 8
 
     q9 = by_id["100K_9_q2_contradiction_resolution"]
     assert q9["after"] == {
@@ -2839,7 +2839,7 @@ def test_source_pressure_attempt_allocation_converts_q8_without_regressing_q18(
     q8_merge = replayed_by_id["100K_8_q2_contradiction_resolution"]["debug"][
         "source_pressure_merge"
     ]
-    assert q8_merge["candidate_attempt_limit"] == 4
+    assert q8_merge["candidate_attempt_limit"] == 8
     assert q8_merge["accepted_swap_details"][0] == {
         "removed_rank": 10,
         "added_rank": 11,
@@ -4387,6 +4387,40 @@ def test_ranked_below_source_window_diagnostics_targets_bench134_rows() -> None:
     assert by_id["100K_7_q2_contradiction_resolution"]["target_type"] == (
         "near_boundary_ranked_below"
     )
+    rows_by_id = {row["question_id"]: row for row in diagnosed["questions"]}
+    assert diagnosed["fallback_count"] == 0
+    assert diagnosed["summary"]["after"]["hits"] == 70
+    assert diagnosed["summary"]["after"]["complete_questions"] == 29
+    assert rows_by_id["100K_13_q2_contradiction_resolution"]["after"] == {
+        "source_hits": 2,
+        "source_total": 2,
+        "complete": True,
+        "partial": False,
+    }
+    assert rows_by_id["100K_19_q2_contradiction_resolution"]["after"] == {
+        "source_hits": 2,
+        "source_total": 2,
+        "complete": True,
+        "partial": False,
+    }
+    assert rows_by_id["100K_15_q3_contradiction_resolution"]["after"] == {
+        "source_hits": 1,
+        "source_total": 2,
+        "complete": False,
+        "partial": True,
+    }
+    assert rows_by_id["100K_2_q2_contradiction_resolution"]["after"] == {
+        "source_hits": 0,
+        "source_total": 2,
+        "complete": False,
+        "partial": False,
+    }
+    assert rows_by_id["100K_7_q2_contradiction_resolution"]["after"] == {
+        "source_hits": 2,
+        "source_total": 3,
+        "complete": False,
+        "partial": True,
+    }
 
 
 def test_ranked_below_source_window_diagnostics_payload_is_compact() -> None:
