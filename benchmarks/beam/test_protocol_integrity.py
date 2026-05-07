@@ -3157,6 +3157,162 @@ def test_source_pressure_swap_rejects_bundle_improvement_with_marker_regression(
     assert reason == "source_pressure_not_improved"
 
 
+def test_source_pressure_swap_accepts_quality_preserved_bundle_count_regression() -> None:
+    candidates = [
+        _source_pressure_candidate(
+            0,
+            "selected target Michael [observed: now]",
+            "100K_7:50",
+        ),
+        _source_pressure_candidate(1, "selected contradiction bridge [observed: now]", ""),
+        _source_pressure_candidate(2, "selected weak Michael source", "100K_7:96", 0.85),
+        _source_pressure_candidate(
+            3,
+            "I have been collaborating with Michael on projects in Plymouth [observed: now]",
+            "100K_7:16",
+            0.40,
+        ),
+    ]
+    coverage_by_index = {
+        2: BeamCandidateCoverage(
+            2,
+            ("resolution_context",),
+            0.45,
+            {"source_like_score": 0.45, "anchors": ["michael"]},
+        ),
+        3: BeamCandidateCoverage(
+            3,
+            ("resolution_context",),
+            0.80,
+            {"source_like_score": 0.90, "anchors": ["michael", "collaborating"]},
+        ),
+    }
+    before = {
+        "covered_required_slots": 2,
+        "required_relation_bundle_count": 10,
+        "best_required_bundle_score": 1.062798,
+        "best_bundle_score": 1.062798,
+        "source_group_count": 1,
+        "source_identity_count": 3,
+        "source_marker_count": 2,
+        "anchor_hit_count": 11,
+        "displaced_high_confidence_count": 0,
+    }
+    after = {
+        **before,
+        "required_relation_bundle_count": 9,
+        "source_marker_count": 3,
+        "anchor_hit_count": 12,
+        "displaced_high_confidence_count": 1,
+    }
+
+    accepted, reason = _beam_source_pressure_swap_allowed(
+        before,
+        after,
+        candidates,
+        [1, 2, 3],
+        removed_rank=3,
+        added_rank=4,
+        coverage_by_index=coverage_by_index,
+    )
+
+    assert accepted is True
+    assert reason == "source_pressure_quality_preserved"
+
+
+def test_source_pressure_swap_rejects_large_bundle_count_regression() -> None:
+    candidates = [
+        _source_pressure_candidate(
+            0,
+            "selected target Michael [observed: now]",
+            "100K_7:50",
+        ),
+        _source_pressure_candidate(1, "selected contradiction bridge [observed: now]", ""),
+        _source_pressure_candidate(
+            2,
+            "I have been collaborating with Michael on projects in Plymouth [observed: now]",
+            "100K_7:16",
+            0.40,
+        ),
+    ]
+    before = {
+        "covered_required_slots": 2,
+        "required_relation_bundle_count": 10,
+        "best_required_bundle_score": 1.062798,
+        "best_bundle_score": 1.062798,
+        "source_group_count": 1,
+        "source_identity_count": 2,
+        "source_marker_count": 2,
+        "anchor_hit_count": 11,
+        "displaced_high_confidence_count": 0,
+    }
+    after = {
+        **before,
+        "required_relation_bundle_count": 8,
+        "source_identity_count": 3,
+        "source_marker_count": 3,
+        "anchor_hit_count": 12,
+    }
+
+    accepted, reason = _beam_source_pressure_swap_allowed(
+        before,
+        after,
+        candidates,
+        [1, 2],
+        removed_rank=2,
+        added_rank=3,
+    )
+
+    assert accepted is False
+    assert reason == "required_relation_bundle_regression"
+
+
+def test_source_pressure_swap_rejects_weak_unmarked_bundle_count_regression() -> None:
+    # ADVERSARIAL-FP: q7 rank-72-style continuation memories must not be admitted
+    # by quality preservation alone.
+    candidates = [
+        _source_pressure_candidate(
+            0,
+            "selected target Michael [observed: now]",
+            "100K_7:50",
+        ),
+        _source_pressure_candidate(1, "selected weak Michael source", "100K_7:96", 0.85),
+        _source_pressure_candidate(
+            2,
+            "I will ask Michael about easier collaboration and moving closer",
+            "100K_7:18",
+            0.15,
+        ),
+    ]
+    before = {
+        "covered_required_slots": 2,
+        "required_relation_bundle_count": 10,
+        "best_required_bundle_score": 1.062798,
+        "best_bundle_score": 1.062798,
+        "source_group_count": 1,
+        "source_identity_count": 2,
+        "source_marker_count": 2,
+        "anchor_hit_count": 11,
+        "displaced_high_confidence_count": 0,
+    }
+    after = {
+        **before,
+        "required_relation_bundle_count": 9,
+    }
+
+    accepted, reason = _beam_source_pressure_swap_allowed(
+        before,
+        after,
+        candidates,
+        [1, 2],
+        removed_rank=2,
+        added_rank=3,
+    )
+
+    assert accepted is False
+    assert reason == "required_relation_bundle_regression"
+
+
 def test_source_pressure_swap_accepts_candidate_value_improvement_when_metrics_saturate() -> None:
     candidates = [
         _source_pressure_candidate(0, "selected target Alpha [observed: now]", "100K_0:10"),
@@ -5054,7 +5210,6 @@ def test_ranked_below_source_window_diagnostics_partitions_review_required_rows(
     unresolved = diagnostics["unresolved_ranked_below_summary"]
     assert unresolved["target_ranks_by_question"] == {
         "100K_2_q2_contradiction_resolution": [17, 39],
-        "100K_7_q2_contradiction_resolution": [51, 72],
     }
     assert unresolved["by_source_contract"]["review_required"][
         "target_question_ids_by_verdict"
@@ -5065,11 +5220,7 @@ def test_ranked_below_source_window_diagnostics_partitions_review_required_rows(
     }
     assert unresolved["by_source_contract"]["behavior_candidate"][
         "target_question_ids_by_verdict"
-    ] == {
-        "source_pressure_attempted_without_complete_recovery": [
-            "100K_7_q2_contradiction_resolution",
-        ],
-    }
+    ] == {}
 
     by_id = {target["question_id"]: target for target in diagnostics["targets"]}
     assert by_id["100K_2_q2_contradiction_resolution"][
@@ -5078,6 +5229,14 @@ def test_ranked_below_source_window_diagnostics_partitions_review_required_rows(
     assert by_id["100K_7_q2_contradiction_resolution"][
         "source_contract_review_state"
     ] == "behavior_candidate"
+    assert by_id["100K_7_q2_contradiction_resolution"]["verdict"] == (
+        "source_pressure_accepted_with_partial_recovery"
+    )
+    assert by_id["100K_7_q2_contradiction_resolution"]["final"] == {
+        "hits": 2,
+        "total": 3,
+        "complete": False,
+    }
 
 
 def test_ranked_below_source_window_diagnostics_payload_is_compact() -> None:

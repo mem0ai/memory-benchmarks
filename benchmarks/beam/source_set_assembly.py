@@ -954,11 +954,10 @@ def _beam_source_pressure_swap_allowed(
 ) -> tuple[bool, str]:
     if after_metrics["covered_required_slots"] < before_metrics["covered_required_slots"]:
         return False, "required_slot_regression"
-    if (
+    relation_bundle_count_delta = (
         after_metrics["required_relation_bundle_count"]
-        < before_metrics["required_relation_bundle_count"]
-    ):
-        return False, "required_relation_bundle_regression"
+        - before_metrics["required_relation_bundle_count"]
+    )
     if (
         before_metrics.get("source_group_count", 0) > 1
         and after_metrics.get("source_group_count", 0) < before_metrics.get("source_group_count", 0)
@@ -1010,6 +1009,14 @@ def _beam_source_pressure_swap_allowed(
     added_candidate = candidates[added_index] if 0 <= added_index < len(candidates) else {}
     added_score = float(added_candidate.get("score", 0.0) or 0.0)
     added_source_role = str(added_candidate.get("beam_source_role", "") or "").lower()
+    best_required_bundle_preserved = (
+        after_metrics.get("best_required_bundle_score", 0.0)
+        >= before_metrics.get("best_required_bundle_score", 0.0)
+    )
+    best_bundle_preserved = (
+        after_metrics.get("best_bundle_score", 0.0)
+        >= before_metrics.get("best_bundle_score", 0.0)
+    )
     required_bundle_source_confident = (
         added_source_role == "user"
         or added_score >= MIN_REQUIRED_BUNDLE_IMPROVEMENT_SCORE
@@ -1098,6 +1105,25 @@ def _beam_source_pressure_swap_allowed(
         and after_metrics.get("displaced_high_confidence_count", 0)
         <= before_metrics.get("displaced_high_confidence_count", 0)
     )
+    relation_bundle_quality_preserved = (
+        relation_bundle_count_delta < 0
+        and relation_bundle_count_delta >= -1
+        and bool(added_identity)
+        and best_required_bundle_preserved
+        and best_bundle_preserved
+        and after_metrics.get("covered_required_slots", 0)
+        >= before_metrics.get("covered_required_slots", 0)
+        and after_metrics.get("source_group_count", 0)
+        >= before_metrics.get("source_group_count", 0)
+        and after_metrics.get("source_identity_count", 0)
+        >= before_metrics.get("source_identity_count", 0)
+        and after_metrics.get("source_marker_count", 0)
+        > before_metrics.get("source_marker_count", 0)
+        and after_metrics.get("anchor_hit_count", 0)
+        > before_metrics.get("anchor_hit_count", 0)
+    )
+    if relation_bundle_count_delta < 0 and not relation_bundle_quality_preserved:
+        return False, "required_relation_bundle_regression"
     if not (
         identity_improved
         or marker_anchor_improved
@@ -1106,6 +1132,7 @@ def _beam_source_pressure_swap_allowed(
         or candidate_value_improved
         or identity_context_preserved
         or marker_loss_identity_replacement
+        or relation_bundle_quality_preserved
     ):
         return False, "source_pressure_not_improved"
 
@@ -1150,8 +1177,11 @@ def _beam_source_pressure_swap_allowed(
         or required_bundle_improved
         or identity_context_preserved
         or marker_loss_identity_replacement
+        or relation_bundle_quality_preserved
     ):
         return True, "source_pressure_value_improved"
+    if relation_bundle_quality_preserved:
+        return True, "source_pressure_quality_preserved"
     return True, "source_pressure_improved"
 
 
