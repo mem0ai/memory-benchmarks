@@ -1047,12 +1047,18 @@ def _ranked_below_target_type(missing_ranks: list[int]) -> str:
 def _ranked_below_verdict(
     target_type: str,
     attempt_trace: list[dict[str, Any]],
+    current: dict[str, Any],
+    final: dict[str, Any],
 ) -> str:
     if not target_type:
         return "not_ranked_below_target"
     if not attempt_trace:
         return "source_pressure_trace_missing"
     if any(row.get("accepted") for row in attempt_trace):
+        if final.get("complete"):
+            return "source_pressure_accepted_with_complete_recovery"
+        if int(final.get("hits", 0) or 0) > int(current.get("hits", 0) or 0):
+            return "source_pressure_accepted_with_partial_recovery"
         return "source_pressure_accepted_without_complete_recovery"
     if any(row.get("attempted") for row in attempt_trace):
         return "source_pressure_attempted_without_complete_recovery"
@@ -1077,13 +1083,23 @@ def _ranked_below_missing_source_ranks(
     return sorted(set(missing_ranks))
 
 
-def _accepted_without_recovery_summary(
+def _compact_replay_after(row: dict[str, Any]) -> dict[str, Any]:
+    after = row.get("after") or {}
+    return {
+        "hits": int(after.get("source_hits", 0) or 0),
+        "total": int(after.get("source_total", 0) or 0),
+        "complete": bool(after.get("complete")),
+    }
+
+
+def _accepted_target_summary(
     targets: list[dict[str, Any]],
+    verdict: str,
 ) -> dict[str, Any]:
     accepted_targets = [
         target
         for target in targets
-        if target.get("verdict") == "source_pressure_accepted_without_complete_recovery"
+        if target.get("verdict") == verdict
     ]
     by_reason: Counter[str] = Counter()
     target_ranks_by_question: dict[str, list[int]] = {}
@@ -1131,6 +1147,27 @@ def _accepted_without_recovery_summary(
             if target.get("question_id")
         ),
         "target_ranks_by_question": dict(sorted(target_ranks_by_question.items())),
+    }
+
+
+def _accepted_recovery_summary(
+    targets: list[dict[str, Any]],
+) -> dict[str, Any]:
+    accepted_verdicts = [
+        "source_pressure_accepted_with_complete_recovery",
+        "source_pressure_accepted_with_partial_recovery",
+        "source_pressure_accepted_without_complete_recovery",
+    ]
+    by_verdict = {
+        verdict: _accepted_target_summary(targets, verdict)
+        for verdict in accepted_verdicts
+    }
+    return {
+        "target_count": sum(row["target_count"] for row in by_verdict.values()),
+        "accepted_attempt_count": sum(
+            row["accepted_attempt_count"] for row in by_verdict.values()
+        ),
+        "by_verdict": by_verdict,
     }
 
 
@@ -1186,7 +1223,8 @@ def _build_ranked_below_source_window_diagnostics(
             replay_row,
             missing_ranks,
         )
-        verdict = _ranked_below_verdict(target_type, attempt_trace)
+        final = _compact_replay_after(replay_row)
+        verdict = _ranked_below_verdict(target_type, attempt_trace, top10, final)
 
         by_target_type[target_type] += 1
         by_verdict[verdict] += 1
@@ -1195,6 +1233,7 @@ def _build_ranked_below_source_window_diagnostics(
                 "question_id": question_id,
                 "target_type": target_type,
                 "current": top10,
+                "final": final,
                 "top20": _compact_cutoff(evaluation, "top_20"),
                 "top50": top50,
                 "all": all_cutoff,
@@ -1228,8 +1267,10 @@ def _build_ranked_below_source_window_diagnostics(
         "by_target_type": dict(sorted(by_target_type.items())),
         "by_verdict": dict(sorted(by_verdict.items())),
         "target_question_ids": [str(target.get("question_id", "")) for target in targets],
-        "accepted_without_recovery_summary": _accepted_without_recovery_summary(
-            targets
+        "accepted_recovery_summary": _accepted_recovery_summary(targets),
+        "accepted_without_recovery_summary": _accepted_target_summary(
+            targets,
+            "source_pressure_accepted_without_complete_recovery",
         ),
         "targets": targets,
     }

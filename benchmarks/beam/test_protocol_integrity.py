@@ -4550,12 +4550,30 @@ def test_ranked_below_source_window_diagnostics_targets_bench134_rows() -> None:
         "mixed_boundary_and_deep_ranked_below": 1,
         "near_boundary_ranked_below": 3,
     }
+    assert diagnostics["by_verdict"] == {
+        "source_pressure_accepted_with_complete_recovery": 4,
+        "source_pressure_attempted_without_complete_recovery": 1,
+        "source_pressure_unattempted_due_limit": 2,
+    }
     assert set(diagnostics["target_question_ids"]) == expected_ids
     assert "100K_10_q3_contradiction_resolution" not in diagnostics[
         "target_question_ids"
     ]
     accepted_summary = diagnostics["accepted_without_recovery_summary"]
     assert accepted_summary == {
+        "target_count": 0,
+        "accepted_attempt_count": 0,
+        "by_reason": {},
+        "zero_metric_delta_accept_count": 0,
+        "high_confidence_displacement_accept_count": 0,
+        "source_identity_nonpositive_delta_accept_count": 0,
+        "target_question_ids": [],
+        "target_ranks_by_question": {},
+    }
+    recovered_summary = diagnostics["accepted_recovery_summary"]["by_verdict"][
+        "source_pressure_accepted_with_complete_recovery"
+    ]
+    assert recovered_summary == {
         "target_count": 4,
         "accepted_attempt_count": 4,
         "by_reason": {
@@ -4590,6 +4608,19 @@ def test_ranked_below_source_window_diagnostics_targets_bench134_rows() -> None:
     assert by_id["100K_9_q2_contradiction_resolution"]["target_type"] == (
         "deep_ranked_below"
     )
+    assert by_id["100K_9_q2_contradiction_resolution"]["verdict"] == (
+        "source_pressure_accepted_with_complete_recovery"
+    )
+    assert by_id["100K_9_q2_contradiction_resolution"]["current"] == {
+        "complete": False,
+        "hits": 2,
+        "total": 3,
+    }
+    assert by_id["100K_9_q2_contradiction_resolution"]["final"] == {
+        "complete": True,
+        "hits": 3,
+        "total": 3,
+    }
     assert by_id["100K_7_q2_contradiction_resolution"]["target_type"] == (
         "near_boundary_ranked_below"
     )
@@ -4647,12 +4678,16 @@ def test_ranked_below_source_window_diagnostics_payload_is_compact() -> None:
     diagnostics = diagnosed["output_chain_diagnostics"][
         "ranked_below_source_window_diagnostics"
     ]
-    summary = diagnostics["accepted_without_recovery_summary"]
+    summaries = [
+        diagnostics["accepted_without_recovery_summary"],
+        diagnostics["accepted_recovery_summary"],
+    ]
 
     for target in diagnostics["targets"]:
         feature_matrix = target["feature_matrix"]
         attempt_trace = target["source_pressure_attempt_trace"]
         assert target["current"]["complete"] is False
+        assert set(target["final"]) == {"hits", "total", "complete"}
         assert target["top50"]["complete"] or target["all"]["complete"]
         assert len(attempt_trace) == len(target["ranked_below_source_ranks"])
         assert all(
@@ -4675,10 +4710,11 @@ def test_ranked_below_source_window_diagnostics_payload_is_compact() -> None:
             assert "boundary_rank" not in trace
             assert trace["target_rank"] in target["ranked_below_source_ranks"]
             assert trace["limit_states"]
-    assert all(
-        forbidden not in json.dumps(summary).lower()
-        for forbidden in ("candidate", "memory", "answer", "judge")
-    )
+    for summary in summaries:
+        assert all(
+            forbidden not in json.dumps(summary).lower()
+            for forbidden in ("candidate", "memory", "answer", "judge")
+        )
 
 
 def test_source_contract_diagnostics_missing_fields_requires_review() -> None:
