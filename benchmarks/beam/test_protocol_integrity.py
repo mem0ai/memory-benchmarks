@@ -27,6 +27,8 @@ from benchmarks.beam.run import (
     compute_source_semantic_temporal_coverage,
     get_time_anchor_observation,
     parse_args,
+    SEED_PREFLIGHT_FAILURE_EXIT_CODE,
+    write_seed_preflight_failure_report,
 )
 from benchmarks.beam.replay_source_context_pack import (
     _source_contract_diagnostics,
@@ -517,6 +519,56 @@ def test_pith_replay_seed_fresh_rejects_fatal_floor_breach(tmp_path) -> None:
     assert manifest["passed"] is False
     assert "seed_fatal_floor_breaches=2" in manifest["failures"]
     assert manifest["counts"]["fatal_floor_breach_events"] == 1
+
+
+def test_seed_preflight_failure_report_records_failure_status(tmp_path) -> None:
+    seed_manifest = {
+        "passed": False,
+        "failures": ["seed_concepts=1"],
+        "counts": {"concepts": 1},
+    }
+
+    path, created = write_seed_preflight_failure_report(
+        output_dir=str(tmp_path),
+        project_name="seed-test",
+        run_id="run123",
+        timestamp="20260508_000000",
+        benchmark_protocol={"seed_manifest": seed_manifest},
+        seed_manifest=seed_manifest,
+    )
+
+    payload = json.loads(path.read_text())
+    assert created is True
+    assert path.name == "beam_results_20260508_000000_seed_failed.json"
+    assert payload["metadata"]["status"] == "seed_preflight_failed"
+    assert payload["metadata"]["seed_manifest"]["failures"] == ["seed_concepts=1"]
+    assert SEED_PREFLIGHT_FAILURE_EXIT_CODE != 0
+
+
+def test_seed_preflight_failure_report_reuses_existing_report(tmp_path) -> None:
+    seed_manifest = {"passed": False, "failures": ["seed_concepts=1"]}
+    first_path, first_created = write_seed_preflight_failure_report(
+        output_dir=str(tmp_path),
+        project_name="seed-test",
+        run_id="run123",
+        timestamp="20260508_000000",
+        benchmark_protocol={},
+        seed_manifest=seed_manifest,
+    )
+
+    second_path, second_created = write_seed_preflight_failure_report(
+        output_dir=str(tmp_path),
+        project_name="seed-test",
+        run_id="run456",
+        timestamp="20260508_000001",
+        benchmark_protocol={},
+        seed_manifest={"passed": False, "failures": ["seed_concepts=2"]},
+    )
+
+    assert first_created is True
+    assert second_created is False
+    assert second_path == first_path
+    assert len(list(tmp_path.glob("*_seed_failed.json"))) == 1
 
 
 def test_pith_replay_seed_preserved_floor_breach_is_not_fatal(tmp_path) -> None:

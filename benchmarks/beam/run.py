@@ -108,6 +108,7 @@ REQUIRED_PITH_BENCHMARK_ENV = (
     "PITH_DB_PATH",
 )
 MIN_PITH_SESSION_LEARN_RATE_LIMIT = 1000
+SEED_PREFLIGHT_FAILURE_EXIT_CODE = 2
 
 
 # ===============================================================================
@@ -1292,6 +1293,47 @@ def audit_pith_replay_seed(
         "failures": failures,
         "passed": not failures,
     }
+
+
+def _existing_seed_failure_reports(output_dir: str) -> list[Path]:
+    """Return existing seed-preflight failure reports for an output directory."""
+    return sorted(Path(output_dir).glob("beam_results_*_seed_failed.json"))
+
+
+def write_seed_preflight_failure_report(
+    *,
+    output_dir: str,
+    project_name: str,
+    run_id: str,
+    timestamp: str,
+    benchmark_protocol: dict[str, Any],
+    seed_manifest: dict[str, Any],
+) -> tuple[Path, bool]:
+    """Write at most one seed-preflight failure report per output directory.
+
+    Fresh replay relaunches against a dirty DB should fail loudly without
+    generating a new report on every supervisor restart.
+    """
+    existing_reports = _existing_seed_failure_reports(output_dir)
+    if existing_reports:
+        return existing_reports[-1], False
+
+    failed_path = Path(output_dir) / f"beam_results_{timestamp}_seed_failed.json"
+    failure_payload = {
+        "metadata": {
+            "benchmark": "beam",
+            "project_name": project_name,
+            "run_id": run_id,
+            "timestamp": timestamp,
+            "status": "seed_preflight_failed",
+            "benchmark_protocol": benchmark_protocol,
+            "seed_manifest": seed_manifest,
+        },
+        "metrics_by_cutoff": {},
+        "evaluations": [],
+    }
+    save_result_json(str(failed_path), failure_payload)
+    return failed_path, True
 
 
 def compute_exact_source_coverage(
@@ -2712,35 +2754,30 @@ async def async_main() -> None:
 
         if seed_manifest["failures"]:
             timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-            failed_path = os.path.join(
-                args.output_dir,
-                f"beam_results_{timestamp}_seed_failed.json",
-            )
-            failure_payload = {
-                "metadata": {
-                    "benchmark": "beam",
-                    "project_name": args.project_name,
-                    "run_id": run_id,
-                    "timestamp": timestamp,
-                    "benchmark_protocol": benchmark_protocol,
-                },
-                "metrics_by_cutoff": {},
-                "evaluations": [],
-            }
             try:
-                save_result_json(failed_path, failure_payload)
+                failed_path, created_report = write_seed_preflight_failure_report(
+                    output_dir=args.output_dir,
+                    project_name=args.project_name,
+                    run_id=run_id,
+                    timestamp=timestamp,
+                    benchmark_protocol=benchmark_protocol,
+                    seed_manifest=seed_manifest,
+                )
             except OSError as exc:
                 print("\nPith replay seed preflight failed:")
                 for failure in seed_manifest["failures"]:
                     print(f"  - {failure}")
                 print(f"  - seed_failure_report_unwritable={exc}")
-                return
+                sys.exit(SEED_PREFLIGHT_FAILURE_EXIT_CODE)
             print("\nPith replay seed preflight failed:")
             for failure in seed_manifest["failures"]:
                 print(f"  - {failure}")
             print(f"Seed manifest saved to: {seed_manifest_path}")
-            print(f"Seed failure report saved to: {failed_path}")
-            return
+            if created_report:
+                print(f"Seed failure report saved to: {failed_path}")
+            else:
+                print(f"Seed failure report already exists: {failed_path}")
+            sys.exit(SEED_PREFLIGHT_FAILURE_EXIT_CODE)
 
     # Download dataset
     dataset = download_dataset(chat_sizes, cache_dir, logger)
