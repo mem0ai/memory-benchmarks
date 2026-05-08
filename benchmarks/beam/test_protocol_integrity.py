@@ -1681,6 +1681,25 @@ def test_beam_source_context_facets_are_capped_and_deduped() -> None:
     assert facets[0][0] == "raw"
 
 
+def test_beam_source_context_facets_support_summarization_source_recall() -> None:
+    facets = PithClient._beam_source_context_facets(
+        "Can you summarize how my probability concepts developed?",
+        "summarization",
+    )
+
+    labels = [label for label, _query in facets]
+    assert labels[:4] == [
+        "raw",
+        "development_arc",
+        "topic_progression",
+        "supporting_details",
+    ]
+    assert all("probability" in query.lower() for _label, query in facets)
+    assert PithClient._beam_include_verbatim(
+        {"benchmark": "beam", "question_type": "summarization"}
+    )
+
+
 def test_candidate_recall_repair_queries_are_capped_and_triggered_by_gaps() -> None:
     debug = {
         "fallback_reason": "NO_BUNDLE_FORMED_FALLBACK",
@@ -1788,6 +1807,109 @@ def test_candidate_recall_repair_does_not_trigger_guarded_debt_without_source_pr
     )
 
     assert reasons == []
+
+
+def test_candidate_recall_repair_triggers_on_source_pressure_promoted_recall_check() -> None:
+    debug = {
+        "fallback_reason": None,
+        "unresolved_slots": [],
+        "category_hints": ["SOURCE_SET_CHALLENGER_PROMOTED"],
+        "bundle_summary": {
+            "by_type": {"ordered_event_chain": 12},
+            "top_bundles": [
+                {"coverage_features": {"source_group_coherence": 1.0}}
+            ],
+        },
+        "source_pressure_merge": {
+            "decision": "source_pressure_merged",
+            "after_metrics": {
+                "displaced_high_confidence_count": 5,
+                "source_identity_count": 7,
+            },
+        },
+    }
+
+    reasons = PithClient._beam_candidate_recall_repair_trigger_reasons(
+        debug,
+        "event_ordering",
+    )
+
+    assert reasons == ["source_pressure_challenger_recall_check"]
+    queries = PithClient._beam_candidate_recall_repair_queries(
+        "Can you walk me through the order I brought up personal work challenges?",
+        "event_ordering",
+        debug,
+    )
+    assert [label for label, _query in queries] == [
+        "repair_event_start",
+        "repair_event_end",
+        "repair_event_date",
+    ]
+
+
+def test_candidate_recall_repair_supports_summarization_source_pressure() -> None:
+    debug = {
+        "fallback_reason": None,
+        "unresolved_slots": [],
+        "category_hints": ["SOURCE_SET_CHALLENGER_PROMOTED"],
+        "bundle_summary": {
+            "by_type": {"source_summary": 3},
+            "top_bundles": [
+                {"coverage_features": {"source_group_coherence": 1.0}}
+            ],
+        },
+        "source_pressure_merge": {
+            "decision": "source_pressure_merged",
+            "after_metrics": {
+                "displaced_high_confidence_count": 2,
+                "source_identity_count": 4,
+            },
+        },
+    }
+
+    queries = PithClient._beam_candidate_recall_repair_queries(
+        "Summarize how my probability concepts developed across the chats.",
+        "summarization",
+        debug,
+    )
+
+    assert [label for label, _query in queries] == [
+        "repair_summary_start",
+        "repair_summary_update",
+        "repair_summary_detail",
+    ]
+    assert all("probability" in query.lower() for _label, query in queries)
+
+
+def test_candidate_recall_repair_does_not_trigger_for_unpressured_promoted_context() -> None:
+    # ADVERSARIAL-FP: a complete promoted context without source-pressure churn should
+    # not receive an extra repair pass just because the challenger won.
+    debug = {
+        "fallback_reason": None,
+        "unresolved_slots": [],
+        "category_hints": ["SOURCE_SET_CHALLENGER_PROMOTED"],
+        "bundle_summary": {
+            "by_type": {"ordered_event_chain": 12},
+            "top_bundles": [
+                {"coverage_features": {"source_group_coherence": 1.0}}
+            ],
+        },
+        "source_pressure_merge": {
+            "decision": "source_set_preserved",
+            "after_metrics": {
+                "displaced_high_confidence_count": 0,
+                "source_identity_count": 4,
+            },
+        },
+    }
+
+    assert (
+        PithClient._beam_candidate_recall_repair_trigger_reasons(
+            debug,
+            "event_ordering",
+        )
+        == []
+    )
 
 
 def test_candidate_recall_repair_ignores_gold_fields_by_construction() -> None:

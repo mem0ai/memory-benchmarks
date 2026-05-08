@@ -740,6 +740,7 @@ class PithClient:
             "contradiction_resolution",
             "event_ordering",
             "multi_session_reasoning",
+            "summarization",
             "temporal_reasoning",
         }
 
@@ -1003,8 +1004,16 @@ class PithClient:
             facets.extend(
                 [
                     ("chronology", f"Find chronological milestones for {target}"),
-                    ("development_events", f"Find app development events for {target}"),
-                    ("deployment_events", f"Find deployment or release events for {target}"),
+                    ("event_start", f"Find first or initial event evidence for {target}"),
+                    ("event_update", f"Find later or changed event evidence for {target}"),
+                ]
+            )
+        elif question_type == "summarization":
+            facets.extend(
+                [
+                    ("development_arc", f"Find development history evidence about {target}"),
+                    ("topic_progression", f"Find how understanding or approach changed for {target}"),
+                    ("supporting_details", f"Find specific supporting examples for {clean_query}"),
                 ]
             )
         else:
@@ -1066,6 +1075,16 @@ class PithClient:
         ):
             reasons.append("answer_window_required_slot_guarded_source_debt")
 
+        pressure_debug = assembly_debug.get("source_pressure_merge") or {}
+        pressure_metrics = pressure_debug.get("after_metrics") or {}
+        if (
+            question_type in {"event_ordering", "summarization"}
+            and "SOURCE_SET_CHALLENGER_PROMOTED" in category_hints
+            and pressure_debug.get("decision") == "source_pressure_merged"
+            and metric_int(pressure_metrics, "displaced_high_confidence_count") > 0
+        ):
+            reasons.append("source_pressure_challenger_recall_check")
+
         if (
             assembly_debug.get("compiler_passthru_reason")
             == "COMPILER_PASSTHRU_BASELINE_COVERS_REQUIRED_SLOTS"
@@ -1124,9 +1143,9 @@ class PithClient:
                 ("repair_update", f"Find later update or resolution evidence about {target}"),
             ],
             "event_ordering": [
-                ("repair_event_start", f"Find start began initial chronological evidence about {target}"),
-                ("repair_event_end", f"Find completed finished shipped chronological evidence about {target}"),
-                ("repair_event_date", f"Find dated deployment release milestone evidence about {target}"),
+                ("repair_event_start", f"Find first initial event evidence about {target}"),
+                ("repair_event_end", f"Find later final event evidence about {target}"),
+                ("repair_event_date", f"Find dated chronological evidence about {target}"),
             ],
             "multi_session_reasoning": [
                 ("repair_bridge", f"Find bridge supporting fact across sessions about {target}"),
@@ -1137,6 +1156,11 @@ class PithClient:
                 ("repair_earlier", f"Find earlier started initial state evidence about {target}"),
                 ("repair_later", f"Find later completed final state evidence about {target}"),
                 ("repair_date", f"Find explicit date time anchor evidence about {target}"),
+            ],
+            "summarization": [
+                ("repair_summary_start", f"Find early background evidence about {target}"),
+                ("repair_summary_update", f"Find later development evidence about {target}"),
+                ("repair_summary_detail", f"Find specific supporting examples about {target}"),
             ],
         }.get(question_type, [("repair_source", f"Find direct source evidence about {target}")])
 
