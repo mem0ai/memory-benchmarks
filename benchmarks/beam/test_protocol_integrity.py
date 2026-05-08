@@ -875,6 +875,46 @@ def test_source_extracted_concepts_preserves_duplicate_aliases() -> None:
     ]
 
 
+def test_direct_source_identity_accepts_generic_source_fields() -> None:
+    identity = PithClient._beam_direct_source_identity_from_concept(
+        {
+            "summary": "Observed source-backed concept",
+            "metadata": {
+                "source_key": "100K_3:44",
+                "source_turn_id": "44",
+                "source_turn_index": 7,
+                "source_batch_idx": 2,
+                "source_role": "user",
+                "role": "derived_concept",
+            },
+        }
+    )
+
+    assert identity["beam_source_key"] == "100K_3:44"
+    assert identity["beam_source_turn_id"] == "44"
+    assert identity["beam_source_turn_index"] == 7
+    assert identity["beam_source_batch_idx"] == 2
+    assert identity["beam_source_role"] == "user"
+
+
+def test_direct_source_identity_prefers_beam_fields_over_generic_source_fields() -> None:
+    identity = PithClient._beam_direct_source_identity_from_concept(
+        {
+            "metadata": {
+                "beam_source_key": "100K_3:beam",
+                "beam_source_role": "assistant",
+                "source_key": "100K_3:generic",
+                "source_turn_id": "generic-turn",
+                "source_role": "user",
+            }
+        }
+    )
+
+    assert identity["beam_source_key"] == "100K_3:beam"
+    assert identity["beam_source_role"] == "assistant"
+    assert identity["beam_source_turn_id"] == "generic-turn"
+
+
 def _write_bridge_test_db(
     db_path: Path,
     *,
@@ -1752,6 +1792,45 @@ def test_beam_source_context_facets_support_summarization_source_recall() -> Non
     )
 
 
+def test_beam_source_context_facets_support_raw_source_preservation_qtypes() -> None:
+    expected_labels = {
+        "information_extraction": [
+            "raw",
+            "direct_evidence",
+            "named_details",
+            "source_statement",
+        ],
+        "knowledge_update": [
+            "raw",
+            "prior_state",
+            "later_update",
+            "changed_decision",
+        ],
+        "preference_following": [
+            "raw",
+            "stated_preference",
+            "preference_constraint",
+            "preference_update",
+        ],
+        "instruction_following": [
+            "raw",
+            "stated_instruction",
+            "instruction_constraint",
+            "instruction_update",
+        ],
+    }
+
+    for question_type, labels in expected_labels.items():
+        facets = PithClient._beam_source_context_facets(
+            "What did I decide about alpha workspace handoff?",
+            question_type,
+        )
+
+        assert [label for label, _query in facets] == labels
+        assert len(facets) <= 6
+        assert all("alpha" in query.lower() for _label, query in facets)
+
+
 def test_candidate_recall_repair_queries_are_capped_and_triggered_by_gaps() -> None:
     debug = {
         "fallback_reason": "NO_BUNDLE_FORMED_FALLBACK",
@@ -1933,6 +2012,83 @@ def test_candidate_recall_repair_supports_summarization_source_pressure() -> Non
     assert all("probability" in query.lower() for _label, query in queries)
 
 
+def test_candidate_recall_repair_supports_temporal_source_pressure_passthrough() -> None:
+    debug = {
+        "fallback_reason": None,
+        "unresolved_slots": [],
+        "category_hints": ["COMPILER_PASSTHRU_BASELINE_COVERS_REQUIRED_SLOTS"],
+        "compiler_passthru_reason": "COMPILER_PASSTHRU_BASELINE_COVERS_REQUIRED_SLOTS",
+        "bundle_summary": {
+            "by_type": {"temporal_anchor_set": 2},
+            "top_bundles": [
+                {"coverage_features": {"source_group_coherence": 1.0}}
+            ],
+        },
+        "source_pressure_merge": {
+            "decision": "source_pressure_merged",
+            "after_metrics": {
+                "displaced_high_confidence_count": 3,
+                "source_identity_count": 5,
+            },
+        },
+    }
+
+    reasons = PithClient._beam_candidate_recall_repair_trigger_reasons(
+        debug,
+        "temporal_reasoning",
+    )
+
+    assert reasons == ["source_pressure_passthrough_recall_check"]
+    queries = PithClient._beam_candidate_recall_repair_queries(
+        "How long after the alpha kickoff did the beta decision happen?",
+        "temporal_reasoning",
+        debug,
+    )
+    assert [label for label, _query in queries] == [
+        "repair_earlier",
+        "repair_later",
+        "repair_date",
+    ]
+
+
+def test_candidate_recall_repair_supports_multi_session_source_pressure() -> None:
+    debug = {
+        "fallback_reason": None,
+        "unresolved_slots": [],
+        "category_hints": ["SOURCE_SET_CHALLENGER_PROMOTED"],
+        "bundle_summary": {
+            "by_type": {"cross_session_bridge": 2},
+            "top_bundles": [
+                {"coverage_features": {"source_group_coherence": 1.0}}
+            ],
+        },
+        "source_pressure_merge": {
+            "decision": "source_pressure_merged",
+            "after_metrics": {
+                "displaced_high_confidence_count": 2,
+                "source_identity_count": 4,
+            },
+        },
+    }
+
+    reasons = PithClient._beam_candidate_recall_repair_trigger_reasons(
+        debug,
+        "multi_session_reasoning",
+    )
+
+    assert reasons == ["source_pressure_challenger_recall_check"]
+    queries = PithClient._beam_candidate_recall_repair_queries(
+        "Across sessions, what changed about the alpha handoff?",
+        "multi_session_reasoning",
+        debug,
+    )
+    assert [label for label, _query in queries] == [
+        "repair_bridge",
+        "repair_update",
+        "repair_session",
+    ]
+
+
 def test_candidate_recall_repair_does_not_trigger_for_unpressured_promoted_context() -> None:
     # ADVERSARIAL-FP: a complete promoted context without source-pressure churn should
     # not receive an extra repair pass just because the challenger won.
@@ -1964,17 +2120,51 @@ def test_candidate_recall_repair_does_not_trigger_for_unpressured_promoted_conte
     )
 
 
+def test_candidate_recall_repair_does_not_trigger_for_zero_displacement_pressure() -> None:
+    # ADVERSARIAL-FP: merged source pressure without actual high-confidence
+    # displacement should not bypass the complete-context repair guard.
+    debug = {
+        "fallback_reason": None,
+        "unresolved_slots": [],
+        "category_hints": ["SOURCE_SET_CHALLENGER_PROMOTED"],
+        "bundle_summary": {
+            "by_type": {"temporal_anchor_set": 3},
+            "top_bundles": [
+                {"coverage_features": {"source_group_coherence": 1.0}}
+            ],
+        },
+        "source_pressure_merge": {
+            "decision": "source_pressure_merged",
+            "after_metrics": {
+                "displaced_high_confidence_count": 0,
+                "source_identity_count": 4,
+            },
+        },
+    }
+
+    assert (
+        PithClient._beam_candidate_recall_repair_trigger_reasons(
+            debug,
+            "temporal_reasoning",
+        )
+        == []
+    )
+
+
 def test_candidate_recall_repair_ignores_gold_fields_by_construction() -> None:
     sources = "\n".join(
         [
             inspect.getsource(PithClient._beam_candidate_recall_repair_trigger_reasons),
             inspect.getsource(PithClient._beam_candidate_recall_repair_queries),
             inspect.getsource(PithClient._beam_repair_candidate_guard),
+            inspect.getsource(PithClient._beam_source_context_facets),
+            inspect.getsource(PithClient._beam_direct_source_identity_from_concept),
         ]
     )
 
     for forbidden in [
         "source_chat_ids",
+        "ground_truth_answer",
         "source_diagnostics",
         "expected_source",
         "rubric",

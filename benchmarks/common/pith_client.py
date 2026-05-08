@@ -369,6 +369,23 @@ class PithClient:
         if "beam_source_role" not in identity and "beam_role" in identity:
             identity["beam_source_role"] = identity["beam_role"]
 
+        generic_source_keys = {
+            "beam_source_key": ("source_key",),
+            "beam_source_turn_id": ("source_turn_id",),
+            "beam_source_turn_index": ("source_turn_index",),
+            "beam_source_batch_idx": ("source_batch_idx",),
+            "beam_source_role": ("source_role",),
+        }
+        for container in containers:
+            for beam_key, generic_keys in generic_source_keys.items():
+                if beam_key in identity:
+                    continue
+                for generic_key in generic_keys:
+                    value = container.get(generic_key)
+                    if value is not None and value != "":
+                        identity[beam_key] = value
+                        break
+
         container_aliases: list[dict[str, Any]] = []
         for container in containers:
             aliases = container.get("beam_source_aliases")
@@ -1016,6 +1033,38 @@ class PithClient:
                     ("supporting_details", f"Find specific supporting examples for {clean_query}"),
                 ]
             )
+        elif question_type == "information_extraction":
+            facets.extend(
+                [
+                    ("direct_evidence", f"Find direct evidence about {target}"),
+                    ("named_details", f"Find names, labels, and concrete details for {target}"),
+                    ("source_statement", f"Find the source statement that supports {clean_query}"),
+                ]
+            )
+        elif question_type == "knowledge_update":
+            facets.extend(
+                [
+                    ("prior_state", f"Find the prior state or earlier understanding for {target}"),
+                    ("later_update", f"Find the later update or correction for {target}"),
+                    ("changed_decision", f"Find what changed in the decision or belief about {target}"),
+                ]
+            )
+        elif question_type == "preference_following":
+            facets.extend(
+                [
+                    ("stated_preference", f"Find the stated preference about {target}"),
+                    ("preference_constraint", f"Find constraints or limits tied to {target}"),
+                    ("preference_update", f"Find later preference updates for {target}"),
+                ]
+            )
+        elif question_type == "instruction_following":
+            facets.extend(
+                [
+                    ("stated_instruction", f"Find the stated instruction about {target}"),
+                    ("instruction_constraint", f"Find requested constraints tied to {target}"),
+                    ("instruction_update", f"Find later instruction updates for {target}"),
+                ]
+            )
         else:
             return PithClient._beam_query_variants(query, {"question_type": question_type})
 
@@ -1077,13 +1126,30 @@ class PithClient:
 
         pressure_debug = assembly_debug.get("source_pressure_merge") or {}
         pressure_metrics = pressure_debug.get("after_metrics") or {}
+        pressure_merged = pressure_debug.get("decision") == "source_pressure_merged"
+        pressure_displaced_high_confidence = (
+            metric_int(pressure_metrics, "displaced_high_confidence_count") > 0
+        )
         if (
-            question_type in {"event_ordering", "summarization"}
-            and "SOURCE_SET_CHALLENGER_PROMOTED" in category_hints
-            and pressure_debug.get("decision") == "source_pressure_merged"
-            and metric_int(pressure_metrics, "displaced_high_confidence_count") > 0
+            question_type
+            in {
+                "event_ordering",
+                "summarization",
+                "temporal_reasoning",
+                "multi_session_reasoning",
+            }
+            and pressure_merged
+            and pressure_displaced_high_confidence
+            and (
+                "SOURCE_SET_CHALLENGER_PROMOTED" in category_hints
+                or assembly_debug.get("compiler_passthru_reason")
+                == "COMPILER_PASSTHRU_BASELINE_COVERS_REQUIRED_SLOTS"
+            )
         ):
-            reasons.append("source_pressure_challenger_recall_check")
+            if "SOURCE_SET_CHALLENGER_PROMOTED" in category_hints:
+                reasons.append("source_pressure_challenger_recall_check")
+            else:
+                reasons.append("source_pressure_passthrough_recall_check")
 
         if (
             assembly_debug.get("compiler_passthru_reason")
