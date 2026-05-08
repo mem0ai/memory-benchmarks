@@ -19,6 +19,15 @@ TELEMETRY_LEVELS = ("off", "summary", "full")
 LAUNCH_REQUIRED_TELEMETRY_LEVEL = "full"
 FULL_RUN_100K_QUESTION_COUNT = 400
 COMPACT_CANDIDATE_LIMIT = 20
+SOURCE_COMPLETION_BUCKET_SCHEMA_VERSION = "beam-source-completion-buckets-v1"
+SOURCE_COMPLETION_BUCKET_EXAMPLE_LIMIT = 5
+_SOURCE_COMPLETION_BUCKET_KEYS = (
+    "clean_mixed_assembly_miss",
+    "clean_retrieval_absent",
+    "clean_ranked_below",
+    "contract_contaminated",
+    "complete_context_unscored",
+)
 
 _PRODUCT_PRIMITIVES = {
     "information_extraction": "fact_preservation",
@@ -381,7 +390,114 @@ def build_telemetry_summary(rows: list[dict[str, Any]], *, telemetry_level: str 
         "by_context_reason": dict(sorted(context_reasons.items())),
         "by_all_reason": dict(sorted(all_reasons.items())),
         "score_views": _score_views(rows),
+        "source_completion_buckets": build_source_completion_buckets(rows),
         "missing_field_counts": dict(sorted(missing.items())),
+    }
+
+
+def build_source_completion_buckets(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    buckets = {key: _empty_source_completion_bucket() for key in _SOURCE_COMPLETION_BUCKET_KEYS}
+    for row in rows:
+        bucket_name = _source_completion_bucket_name(row)
+        if not bucket_name:
+            continue
+        bucket = buckets[bucket_name]
+        bucket["rows"] += 1
+
+        identity = row.get("identity") if isinstance(row.get("identity"), dict) else {}
+        question_type = str(identity.get("question_type") or "unknown")
+        bucket["question_types"][question_type] += 1
+
+        for state, count in _source_absence_states(row).items():
+            bucket["source_states"][state] += count
+
+        assembly = row.get("assembly") if isinstance(row.get("assembly"), dict) else {}
+        bucket["top_10_source_hits"] += _safe_int(assembly.get("source_hits"))
+        bucket["top_10_source_total"] += _safe_int(assembly.get("source_total"))
+
+        if len(bucket["examples"]) < SOURCE_COMPLETION_BUCKET_EXAMPLE_LIMIT:
+            bucket["examples"].append(_source_completion_example(row))
+
+    return {
+        "schema_version": SOURCE_COMPLETION_BUCKET_SCHEMA_VERSION,
+        "example_limit": SOURCE_COMPLETION_BUCKET_EXAMPLE_LIMIT,
+        "buckets": {
+            key: {
+                **bucket,
+                "question_types": dict(sorted(bucket["question_types"].items())),
+                "source_states": dict(sorted(bucket["source_states"].items())),
+            }
+            for key, bucket in buckets.items()
+        },
+    }
+
+
+def _empty_source_completion_bucket() -> dict[str, Any]:
+    return {
+        "rows": 0,
+        "question_types": Counter(),
+        "source_states": Counter(),
+        "top_10_source_hits": 0,
+        "top_10_source_total": 0,
+        "examples": [],
+    }
+
+
+def _source_completion_bucket_name(row: dict[str, Any]) -> str | None:
+    contract = row.get("benchmark_contract") if isinstance(row.get("benchmark_contract"), dict) else {}
+    if _row_contract_contaminated(contract):
+        return "contract_contaminated"
+
+    failure = row.get("failure_analysis") if isinstance(row.get("failure_analysis"), dict) else {}
+    label = str(failure.get("candidate_failure_label") or "unknown")
+    if label == "assembly_window_miss":
+        return "clean_mixed_assembly_miss"
+    if label == "retrieval_absent":
+        return "clean_retrieval_absent"
+    if label == "ranking_miss":
+        return "clean_ranked_below"
+    if label == "complete_context_unscored":
+        return "complete_context_unscored"
+    return None
+
+
+def _row_contract_contaminated(contract: dict[str, Any]) -> bool:
+    return bool(contract.get("quarantine_reasons") or contract.get("review_reasons"))
+
+
+def _source_absence_states(row: dict[str, Any]) -> Counter[str]:
+    retrieval = row.get("retrieval") if isinstance(row.get("retrieval"), dict) else {}
+    states = retrieval.get("source_absence_state")
+    counter: Counter[str] = Counter()
+    if isinstance(states, dict):
+        for key, value in states.items():
+            counter[str(key)] += _safe_int(value)
+    if counter:
+        return counter
+
+    ranks = retrieval.get("source_ranks") if isinstance(retrieval.get("source_ranks"), list) else []
+    for item in ranks:
+        if isinstance(item, dict):
+            mode = str(item.get("source_hit_mode") or "unknown")
+            counter[mode] += 1
+    return counter
+
+
+def _source_completion_example(row: dict[str, Any]) -> dict[str, Any]:
+    identity = row.get("identity") if isinstance(row.get("identity"), dict) else {}
+    failure = row.get("failure_analysis") if isinstance(row.get("failure_analysis"), dict) else {}
+    assembly = row.get("assembly") if isinstance(row.get("assembly"), dict) else {}
+    contract = row.get("benchmark_contract") if isinstance(row.get("benchmark_contract"), dict) else {}
+    return {
+        "question_id": row.get("question_id"),
+        "conversation_idx": identity.get("conversation_idx"),
+        "question_type": identity.get("question_type", "unknown"),
+        "candidate_failure_label": failure.get("candidate_failure_label", "unknown"),
+        "raw_root_cause": failure.get("raw_root_cause", "unknown"),
+        "source_hits": assembly.get("source_hits"),
+        "source_total": assembly.get("source_total"),
+        "review_reasons": list(contract.get("review_reasons", []) or []),
+        "quarantine_reasons": list(contract.get("quarantine_reasons", []) or []),
     }
 
 
@@ -428,6 +544,13 @@ def _row_score(row: dict[str, Any]) -> float:
         return float(answer.get("score", 0.0) or 0.0)
     except (TypeError, ValueError):
         return 0.0
+
+
+def _safe_int(value: Any) -> int:
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError):
+        return 0
 
 
 def build_run_manifest(

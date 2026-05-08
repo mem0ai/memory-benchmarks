@@ -381,6 +381,89 @@ def test_telemetry_summary_reports_reason_channels_and_score_views() -> None:
     assert summary["score_views"]["review_clean"]["correct"] == 1
 
 
+def test_telemetry_summary_reports_source_completion_buckets() -> None:
+    mixed_rows = []
+    for idx in range(6):
+        evaluation = _evaluation(
+            question_type="contradiction_resolution",
+            retrieval_root="PARTIAL_SOURCE_SET_MISS",
+        )
+        evaluation["question_id"] = f"100K_0_q{idx}_contradiction_resolution"
+        evaluation["source_diagnostics"]["source_absence_diagnostics"] = {
+            "by_state": {
+                "present_in_answer_window": 1,
+                "present_with_source_identity_mismatch": 1,
+            }
+        }
+        evaluation["source_diagnostics"]["cutoffs"]["top_10"]["source_hits"] = 1
+        evaluation["source_diagnostics"]["cutoffs"]["top_10"]["source_total"] = 2
+        mixed_rows.append(build_question_telemetry(evaluation, telemetry_level="full"))
+
+    retrieval_absent_eval = _evaluation(retrieval_root="SOURCE_SET_ABSENT_FROM_RETRIEVAL")
+    retrieval_absent_eval["source_diagnostics"]["source_absence_diagnostics"] = {
+        "by_state": {"absent_from_retrieval": 1}
+    }
+    del retrieval_absent_eval["cutoff_results"]
+
+    ranked_zero_eval = _evaluation(retrieval_root="RANKED_BELOW_ANSWER_CUTOFF")
+    ranked_zero_eval["question_id"] = "100K_0_q7_temporal_reasoning"
+    ranked_zero_eval["source_diagnostics"]["source_absence_diagnostics"] = {
+        "by_state": {"ranked_below_answer_cutoff": 1}
+    }
+
+    ranked_one_eval = _evaluation(retrieval_root="RANKED_BELOW_ANSWER_CUTOFF")
+    ranked_one_eval["question_id"] = "100K_0_q8_temporal_reasoning"
+    ranked_one_eval["source_diagnostics"]["source_absence_diagnostics"] = {
+        "by_state": {"ranked_below_answer_cutoff": 1}
+    }
+    ranked_one_eval["source_diagnostics"]["cutoffs"]["top_10"]["source_hits"] = 1
+    ranked_one_eval["source_diagnostics"]["cutoffs"]["top_10"]["source_total"] = 2
+
+    contaminated_eval = _evaluation(
+        question_type="knowledge_update",
+        retrieval_root="SOURCE_SET_ABSENT_FROM_RETRIEVAL",
+    )
+    contaminated_eval["rubric"] = ["LLM response should state: May 22"]
+    contaminated_eval["retrieval"]["search_results"][0]["memory"] = "The appointment is scheduled for May 20."
+
+    complete_unscored_eval = _evaluation(retrieval_root="COMPLETE_IN_ANSWER_CONTEXT")
+    complete_unscored_eval["question_id"] = "100K_0_q10_temporal_reasoning"
+    del complete_unscored_eval["cutoff_results"]
+
+    rows = [
+        *mixed_rows,
+        build_question_telemetry(retrieval_absent_eval, telemetry_level="full"),
+        build_question_telemetry(ranked_zero_eval, telemetry_level="full"),
+        build_question_telemetry(ranked_one_eval, telemetry_level="full"),
+        build_question_telemetry(contaminated_eval, telemetry_level="full"),
+        build_question_telemetry(complete_unscored_eval, telemetry_level="full"),
+    ]
+
+    buckets = build_telemetry_summary(rows)["source_completion_buckets"]["buckets"]
+
+    mixed = buckets["clean_mixed_assembly_miss"]
+    assert mixed["rows"] == 6
+    assert mixed["question_types"] == {"contradiction_resolution": 6}
+    assert mixed["source_states"] == {
+        "present_in_answer_window": 6,
+        "present_with_source_identity_mismatch": 6,
+    }
+    assert mixed["top_10_source_hits"] == 6
+    assert mixed["top_10_source_total"] == 12
+    assert len(mixed["examples"]) == 5
+
+    assert buckets["clean_retrieval_absent"]["rows"] == 1
+    assert buckets["clean_retrieval_absent"]["source_states"] == {"absent_from_retrieval": 1}
+    assert buckets["clean_ranked_below"]["rows"] == 2
+    assert buckets["clean_ranked_below"]["top_10_source_hits"] == 1
+    assert buckets["clean_ranked_below"]["top_10_source_total"] == 3
+    assert buckets["contract_contaminated"]["rows"] == 1
+    assert buckets["contract_contaminated"]["examples"][0]["review_reasons"] == [
+        "UNSUPPORTED_EXPECTED_ANSWER"
+    ]
+    assert buckets["complete_context_unscored"]["rows"] == 1
+
+
 def test_product_primitive_mapping_all_known_types() -> None:
     expected = {
         "information_extraction": "fact_preservation",
