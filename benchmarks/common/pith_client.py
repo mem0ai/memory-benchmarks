@@ -756,6 +756,8 @@ class PithClient:
         return question_type in {
             "contradiction_resolution",
             "event_ordering",
+            "information_extraction",
+            "knowledge_update",
             "multi_session_reasoning",
             "summarization",
             "temporal_reasoning",

@@ -1831,6 +1831,94 @@ def test_beam_source_context_facets_support_raw_source_preservation_qtypes() -> 
         assert len(facets) <= 6
         assert all("alpha" in query.lower() for _label, query in facets)
 
+    assert PithClient._beam_include_verbatim(
+        {"benchmark": "beam", "question_type": "information_extraction"}
+    )
+    assert PithClient._beam_include_verbatim(
+        {"benchmark": "beam", "question_type": "knowledge_update"}
+    )
+    # ADVERSARIAL-FP: enabling factual source preservation must not route
+    # unrelated BEAM preference/instruction rows through verbatim assembly.
+    assert not PithClient._beam_include_verbatim(
+        {"benchmark": "beam", "question_type": "preference_following"}
+    )
+    assert not PithClient._beam_include_verbatim(
+        {"benchmark": "beam", "question_type": "instruction_following"}
+    )
+
+
+def test_pith_search_routes_factual_qtypes_through_source_set_assembly() -> None:
+    client = PithClient()
+
+    async def fake_search(payload, _user_id):
+        query = payload["message"].lower()
+        if "source statement" in query:
+            return {
+                "activated_concepts": [
+                    {
+                        "concept_id": "ranked-below-factual-source",
+                        "summary": (
+                            "The DynamoDB import origin gate uses the "
+                            "memory-benchmarks source_set_assembly module "
+                            "and writes a module origin probe."
+                        ),
+                        "relevance_score": 0.75,
+                        "confidence": 0.8,
+                        "metadata": {
+                            "beam_source_key": "100K_0:turn-11",
+                            "beam_source_turn_id": "turn-11",
+                            "beam_source_role": "assistant",
+                        },
+                    }
+                ]
+            }
+        return {
+            "activated_concepts": [
+                {
+                    "concept_id": f"top-factual-placeholder-{idx}",
+                    "summary": (
+                        "The DynamoDB import origin gate uses an unknown "
+                        f"placeholder {idx}."
+                    ),
+                    "relevance_score": 0.95 - (idx * 0.01),
+                    "confidence": 0.8,
+                    "metadata": {
+                        "beam_source_key": f"100K_0:turn-{idx}",
+                        "beam_source_turn_id": f"turn-{idx}",
+                        "beam_source_role": "assistant",
+                    },
+                }
+                for idx in range(11)
+            ]
+        }
+
+    client._conversation_search = fake_search  # type: ignore[method-assign]
+    result = asyncio.run(
+        client.search(
+            "What does the DynamoDB import origin gate use and write?",
+            "beam-user",
+            top_k=12,
+            metadata={
+                "benchmark": "beam",
+                "question_id": "100K_0_q7_information_extraction",
+                "question_type": "information_extraction",
+                "source_set_assembly": True,
+                "answer_window": 10,
+            },
+        )
+    )
+
+    assembly_debug = result["query_debug"]["source_set_assembly"]
+    trace = assembly_debug["high_water_recovery_reconciliation"]
+    assert result["query_debug"]["include_verbatim"] is True
+    assert assembly_debug["question_type"] == "information_extraction"
+    assert trace["attempted"] is True
+    assert trace["reason"] == HIGH_WATER_FACTUAL_REASON
+    assert trace["inserted_source_keys"] == ["100K_0:turn-11"]
+    assert "ranked-below-factual-source" in {
+        candidate["id"] for candidate in result["results"][:10]
+    }
+
 
 def test_candidate_recall_repair_queries_are_capped_and_triggered_by_gaps() -> None:
     debug = {
