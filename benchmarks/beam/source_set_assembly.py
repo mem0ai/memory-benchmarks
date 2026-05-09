@@ -19,6 +19,36 @@ MAX_SOURCE_PRESSURE_ATTEMPTS_PER_CANDIDATE = 8
 MIN_REQUIRED_BUNDLE_IMPROVEMENT_SCORE = 0.7
 SOURCE_SET_P95_TARGET_MS = 75.0
 BASELINE_PASSTHRU_REASON = "COMPILER_PASSTHRU_BASELINE_COVERS_REQUIRED_SLOTS"
+HIGH_WATER_FACTUAL_REASON = "high_water_factual_source_recovered"
+HIGH_WATER_FACTUAL_MAX_INSERTIONS = 2
+FACTUAL_SOURCE_QUESTION_TYPES = {"information_extraction", "knowledge_update"}
+FACTUAL_SOURCE_STOPWORDS = {
+    "about",
+    "across",
+    "after",
+    "before",
+    "both",
+    "course",
+    "direct",
+    "evidence",
+    "features",
+    "find",
+    "from",
+    "have",
+    "into",
+    "many",
+    "project",
+    "source",
+    "that",
+    "this",
+    "time",
+    "used",
+    "what",
+    "when",
+    "which",
+    "with",
+    "your",
+}
 
 _STOPWORDS = frozenset(
     {
@@ -601,6 +631,201 @@ def _source_group_key(candidate: dict[str, Any]) -> str:
 def _source_marker_signal(candidate: dict[str, Any]) -> bool:
     memory = str(candidate.get("memory", "") or "").lower()
     return "->->" in memory or "[observed:" in memory or "time anchor" in memory
+
+
+def _factual_query_terms(query: str) -> list[str]:
+    terms: list[str] = []
+    for raw in re.findall(r"[A-Za-z0-9_./#-]{4,}", query or ""):
+        term = raw.lower()
+        if term in FACTUAL_SOURCE_STOPWORDS:
+            continue
+        if term not in terms:
+            terms.append(term)
+    return terms[:12]
+
+
+def _factual_source_support_hits(candidate: dict[str, Any], query_terms: list[str]) -> list[str]:
+    memory = str(candidate.get("memory", "") or "").lower()
+    hits: list[str] = []
+    for term in query_terms:
+        if term in memory and term not in hits:
+            hits.append(term)
+    return hits
+
+
+def _candidate_recovery_key(candidate: dict[str, Any]) -> str:
+    return _source_identity_key(candidate) or str(candidate.get("id", "") or "")
+
+
+def _high_water_factual_trace(
+    *,
+    attempted: bool,
+    reason: str | None = None,
+    inserted: list[str] | None = None,
+    displaced: list[str] | None = None,
+    candidate_rows: list[dict[str, Any]] | None = None,
+    rejected_rows: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    return {
+        "attempted": attempted,
+        "family": "factual_source",
+        "reason": reason,
+        "inserted_source_keys": inserted or [],
+        "displaced_candidate_keys": displaced or [],
+        "candidate_rows": candidate_rows or [],
+        "rejected_candidate_rows": rejected_rows or [],
+        "per_family_budget": {"factual_source": HIGH_WATER_FACTUAL_MAX_INSERTIONS},
+    }
+
+
+def _high_water_factual_candidate_row(
+    candidate: dict[str, Any],
+    *,
+    rank: int,
+    decision: str,
+    support_hits: list[str],
+    displacement_rank: int | None = None,
+    victim: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    row = {
+        **_candidate_trace_identity(candidate),
+        "original_rank": rank,
+        "decision": decision,
+        "support_hits": support_hits,
+    }
+    if displacement_rank is not None:
+        row["displacement_rank"] = displacement_rank
+    if victim is not None:
+        row["victim"] = _candidate_trace_identity(victim)
+    return row
+
+
+def _select_high_water_factual_candidates(
+    candidates: list[dict[str, Any]],
+    ordered_original_ranks: list[int],
+    query: str,
+    question_type: str,
+    answer_window: int,
+    return_limit: int,
+) -> tuple[list[int], dict[str, Any]]:
+    if question_type not in FACTUAL_SOURCE_QUESTION_TYPES:
+        return ordered_original_ranks, _high_water_factual_trace(attempted=False, reason="unsupported_question_type")
+
+    query_terms = _factual_query_terms(query)
+    if not query_terms:
+        return ordered_original_ranks, _high_water_factual_trace(attempted=False, reason="no_query_terms")
+
+    selected_ranks = [rank for rank in ordered_original_ranks[:answer_window] if 1 <= rank <= len(candidates)]
+    selected_keys = {
+        _candidate_recovery_key(candidates[rank - 1])
+        for rank in selected_ranks
+        if _candidate_recovery_key(candidates[rank - 1])
+    }
+    eligible_rows: list[tuple[tuple[int, float, int, str], int, dict[str, Any], list[str]]] = []
+    rejected_rows: list[dict[str, Any]] = []
+    scan_limit = min(return_limit, len(candidates))
+    for rank, candidate in enumerate(candidates[:scan_limit], start=1):
+        key = _candidate_recovery_key(candidate)
+        support_hits = _factual_source_support_hits(candidate, query_terms)
+        rejection_reason: str | None = None
+        if rank in selected_ranks or key in selected_keys:
+            rejection_reason = "already_selected"
+        elif rank <= answer_window:
+            rejection_reason = "already_in_answer_window"
+        elif not (_source_identity_key(candidate) or _source_marker_signal(candidate)):
+            rejection_reason = "not_source_visible"
+        elif len(support_hits) < 2:
+            rejection_reason = "support_below_floor"
+
+        if rejection_reason:
+            rejected_rows.append(
+                _high_water_factual_candidate_row(
+                    candidate,
+                    rank=rank,
+                    decision=f"rejected:{rejection_reason}",
+                    support_hits=support_hits,
+                )
+            )
+            continue
+
+        score = float(candidate.get("score", 0.0) or 0.0)
+        eligible_rows.append(((-len(support_hits), -score, rank, key), rank, candidate, support_hits))
+
+    current_ranks = list(ordered_original_ranks)
+    inserted: list[str] = []
+    displaced: list[str] = []
+    candidate_rows: list[dict[str, Any]] = []
+    for _sort_key, candidate_rank, candidate, support_hits in sorted(eligible_rows, key=lambda item: item[0]):
+        if len(inserted) >= HIGH_WATER_FACTUAL_MAX_INSERTIONS:
+            rejected_rows.append(
+                _high_water_factual_candidate_row(
+                    candidate,
+                    rank=candidate_rank,
+                    decision="rejected:budget_exhausted",
+                    support_hits=support_hits,
+                )
+            )
+            continue
+        selected_ranks = [rank for rank in current_ranks[:answer_window] if 1 <= rank <= len(candidates)]
+        victim_rank = min(
+            selected_ranks,
+            key=lambda rank: (
+                len(_factual_source_support_hits(candidates[rank - 1], query_terms)),
+                float(candidates[rank - 1].get("score", 0.0) or 0.0),
+                -rank,
+            ),
+            default=None,
+        )
+        if victim_rank is None:
+            rejected_rows.append(
+                _high_water_factual_candidate_row(
+                    candidate,
+                    rank=candidate_rank,
+                    decision="rejected:no_displacement_slot",
+                    support_hits=support_hits,
+                )
+            )
+            continue
+        victim = candidates[victim_rank - 1]
+        victim_hits = _factual_source_support_hits(victim, query_terms)
+        if len(support_hits) <= len(victim_hits):
+            rejected_rows.append(
+                _high_water_factual_candidate_row(
+                    candidate,
+                    rank=candidate_rank,
+                    decision="rejected:no_support_improvement",
+                    support_hits=support_hits,
+                )
+            )
+            continue
+        victim_pos = current_ranks.index(victim_rank)
+        current_ranks[victim_pos] = candidate_rank
+        current_ranks = current_ranks[:answer_window] + [
+            rank for rank in range(1, len(candidates) + 1) if rank not in set(current_ranks[:answer_window])
+        ][: max(0, return_limit - answer_window)]
+        inserted_key = _candidate_recovery_key(candidate)
+        victim_key = _candidate_recovery_key(victim)
+        inserted.append(inserted_key)
+        displaced.append(victim_key)
+        candidate_rows.append(
+            _high_water_factual_candidate_row(
+                candidate,
+                rank=candidate_rank,
+                decision="inserted",
+                support_hits=support_hits,
+                displacement_rank=victim_rank,
+                victim=victim,
+            )
+        )
+
+    return current_ranks[:return_limit], _high_water_factual_trace(
+        attempted=True,
+        reason=HIGH_WATER_FACTUAL_REASON if inserted else None,
+        inserted=inserted,
+        displaced=displaced,
+        candidate_rows=candidate_rows,
+        rejected_rows=rejected_rows,
+    )
 
 
 def _indexes_from_ordered_ranks(
@@ -2184,6 +2409,7 @@ def assemble_beam_source_set_context(
             "fallback_reason": "NO_CANDIDATES",
             "ordered_original_ranks": [],
             "selected_reasons": [],
+            "high_water_recovery_reconciliation": None,
             "elapsed_ms": 0.0,
         }
 
@@ -2204,6 +2430,50 @@ def assemble_beam_source_set_context(
         return_limit,
         candidate_coverage=candidate_coverage,
     )
+    high_water_recovery_reconciliation: dict[str, Any] | None = None
+    high_water_ordered_ranks, high_water_recovery_reconciliation = _select_high_water_factual_candidates(
+        candidates,
+        list(compiler_debug["ordered_original_ranks"]),
+        query,
+        question_type,
+        max(1, min(answer_window, len(candidates))),
+        max(1, min(return_limit, len(candidates))),
+    )
+    if high_water_recovery_reconciliation.get("inserted_source_keys"):
+        selected_ranks = high_water_ordered_ranks[: max(1, min(answer_window, len(candidates)))]
+        selected_rank_set = set(selected_ranks)
+        reason_by_rank = {
+            int(reason.get("from_rank", 0) or 0): reason
+            for reason in compiler_debug["selected_reasons"]
+        }
+        inserted_keys = set(high_water_recovery_reconciliation.get("inserted_source_keys") or [])
+        compiler_debug["ordered_original_ranks"] = high_water_ordered_ranks
+        compiler_debug["compiled_top_ranks"] = selected_ranks
+        compiler_debug["displaced_baseline_ranks"] = [
+            rank for rank in compiler_debug["baseline_top_ranks"] if rank not in selected_rank_set
+        ]
+        compiler_debug["displaced_high_confidence_count"] = sum(
+            1
+            for rank in compiler_debug["displaced_baseline_ranks"]
+            if float(candidates[rank - 1].get("score", 0.0) or 0.0) >= 0.7
+        )
+        compiler_debug["compiler_passthru_reason"] = None
+        compiler_debug["selected_reasons"] = [
+            {
+                **_candidate_trace_identity(candidates[rank - 1]),
+                "from_rank": rank,
+                "to_rank": new_index,
+                "reason": HIGH_WATER_FACTUAL_REASON
+                if _candidate_recovery_key(candidates[rank - 1]) in inserted_keys
+                else reason_by_rank.get(rank, {}).get("reason", "score_order_fill"),
+                "slot_ids": reason_by_rank.get(rank, {}).get("slot_ids", []),
+            }
+            for new_index, rank in enumerate(selected_ranks, start=1)
+        ]
+        category_hints = list(compiler_debug.get("category_hints") or [])
+        category_hints.append("HIGH_WATER_FACTUAL_RECOVERED")
+        compiler_debug["category_hints"] = list(dict.fromkeys(category_hints))
+        reranked = [candidates[rank - 1] for rank in high_water_ordered_ranks if 1 <= rank <= len(candidates)]
     bundle_counts: dict[str, int] = {}
     for bundle in bundles:
         bundle_counts[bundle.bundle_type] = bundle_counts.get(bundle.bundle_type, 0) + 1
@@ -2273,6 +2543,7 @@ def assemble_beam_source_set_context(
         "compiler_passthru_reason": compiler_debug["compiler_passthru_reason"],
         "slot_overcoverage_candidates": compiler_debug["slot_overcoverage_candidates"],
         "non_regression_guard_triggered": compiler_debug["non_regression_guard_triggered"],
+        "high_water_recovery_reconciliation": high_water_recovery_reconciliation,
         "challenger_metrics": compiler_debug.get("challenger_metrics"),
         "elapsed_ms": round((time.perf_counter() - started) * 1000, 3),
     }

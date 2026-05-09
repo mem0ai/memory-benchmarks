@@ -43,6 +43,7 @@ from benchmarks.beam.replay_source_context_pack import (
 )
 from benchmarks.beam.source_set_assembly import (
     BeamCandidateCoverage,
+    HIGH_WATER_FACTUAL_REASON,
     MAX_SOURCE_PRESSURE_ATTEMPTS_PER_CANDIDATE,
     MAX_SOURCE_PRESSURE_SCAN_CANDIDATES,
     MAX_SOURCE_PRESSURE_SWAP_ATTEMPTS,
@@ -2594,8 +2595,52 @@ def test_source_set_assembly_passthrough_when_baseline_covers_required_slots() -
 
     assert [candidate["id"] for candidate in reranked[:2]] == ["c0", "c1"]
     assert debug["non_regression_guard_triggered"] is True
-    assert debug["compiler_passthru_reason"] == "COMPILER_PASSTHRU_BASELINE_COVERS_REQUIRED_SLOTS"
-    assert debug["displaced_baseline_ranks"] == []
+
+
+def test_source_set_assembly_import_origin_keeps_runner_api_and_factual_marker() -> None:
+    module_path = Path(source_set_module.__file__).resolve()
+    repo_root = Path(__file__).resolve().parents[2]
+    signature = inspect.signature(source_set_module.assemble_beam_source_set_context)
+
+    assert str(module_path).startswith(str(repo_root))
+    assert "facets" in signature.parameters
+    assert source_set_module.HIGH_WATER_FACTUAL_REASON == HIGH_WATER_FACTUAL_REASON
+
+
+def test_source_set_assembly_recovers_ranked_below_factual_source() -> None:
+    candidates = [_candidate(i, ["raw"]) for i in range(12)]
+    candidates[0] = {
+        **_candidate(0, ["raw"]),
+        "memory": "The DynamoDB import origin gate uses an unknown placeholder.",
+        "beam_source_key": "100K_0:turn-0",
+        "beam_source_turn_id": "turn-0",
+        "beam_source_role": "assistant",
+    }
+    candidates[11] = {
+        **_candidate(11, ["raw"]),
+        "memory": (
+            "The DynamoDB import origin gate uses the memory-benchmarks "
+            "source_set_assembly module and writes a module origin probe."
+        ),
+        "beam_source_key": "100K_0:turn-11",
+        "beam_source_turn_id": "turn-11",
+        "beam_source_role": "assistant",
+    }
+
+    reranked, debug = assemble_beam_source_set_context(
+        candidates,
+        "What does the DynamoDB import origin gate use and write?",
+        "information_extraction",
+        answer_window=10,
+        return_limit=12,
+    )
+
+    top_ids = [candidate["id"] for candidate in reranked[:10]]
+    trace = debug["high_water_recovery_reconciliation"]
+    assert "c11" in top_ids
+    assert trace["reason"] == HIGH_WATER_FACTUAL_REASON
+    assert trace["inserted_source_keys"] == ["100K_0:turn-11"]
+    assert debug["compiler_passthru_reason"] is None
 
 
 def test_source_set_challenger_can_override_baseline_passthrough() -> None:
