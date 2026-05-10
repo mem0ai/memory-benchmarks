@@ -2094,6 +2094,119 @@ def test_candidate_recall_repair_supports_summarization_source_pressure() -> Non
     )
 
     assert [label for label, _query in queries] == [
+        "repair_summary_detail",
+        "repair_summary_timeline",
+    ]
+    assert all("probability" in query.lower() for _label, query in queries)
+
+
+def test_candidate_recall_repair_preserves_summarization_tail_facets() -> None:
+    debug = {
+        "fallback_reason": None,
+        "unresolved_slots": [],
+        "category_hints": ["COMPILER_PASSTHRU_BASELINE_COVERS_REQUIRED_SLOTS"],
+        "compiler_passthru_reason": "COMPILER_PASSTHRU_BASELINE_COVERS_REQUIRED_SLOTS",
+        "bundle_summary": {
+            "by_type": {"source_summary": 3},
+            "top_bundles": [
+                {"coverage_features": {"source_group_coherence": 1.0}}
+            ],
+        },
+        "source_pressure_merge": {
+            "decision": "source_pressure_merged",
+            "after_metrics": {
+                "displaced_high_confidence_count": 2,
+                "source_identity_count": 4,
+            },
+        },
+    }
+
+    queries = PithClient._beam_candidate_recall_repair_queries(
+        "Can you provide a comprehensive summary of how my budget tracker project has progressed, "
+        "including the key features implemented, the development timeline, security enhancements, "
+        "and documentation efforts?",
+        "summarization",
+        debug,
+    )
+    combined = " ".join(query.lower() for _label, query in queries)
+
+    assert len(queries) <= pith_client_module._BEAM_RECALL_REPAIR_MAX_QUERIES
+    assert queries[0][0] == "repair_summary_detail"
+    assert "timeline" in combined
+    assert "security" in combined
+    assert "documentation" in combined
+    assert all(
+        "budget" in query.lower() or "tracker" in query.lower()
+        for label, query in queries
+        if label in {"repair_summary_timeline", "repair_summary_security", "repair_summary_docs"}
+    )
+
+
+def test_candidate_recall_repair_preserves_security_database_topic_core() -> None:
+    debug = {
+        "fallback_reason": None,
+        "unresolved_slots": [],
+        "category_hints": ["SOURCE_SET_CHALLENGER_PROMOTED"],
+        "bundle_summary": {
+            "by_type": {"source_summary": 3},
+            "top_bundles": [
+                {"coverage_features": {"source_group_coherence": 1.0}}
+            ],
+        },
+        "source_pressure_merge": {
+            "decision": "source_pressure_merged",
+            "after_metrics": {
+                "displaced_high_confidence_count": 2,
+                "source_identity_count": 4,
+            },
+        },
+    }
+
+    queries = PithClient._beam_candidate_recall_repair_queries(
+        "Can you give me a comprehensive summary of how I handled the security and "
+        "database challenges in my budget tracker app across our discussions?",
+        "summarization",
+        debug,
+    )
+    combined = " ".join(query.lower() for _label, query in queries)
+
+    assert len(queries) <= pith_client_module._BEAM_RECALL_REPAIR_MAX_QUERIES
+    assert "security" in combined
+    assert "database" in combined
+    assert all(
+        "budget" in query.lower() or "tracker" in query.lower() or "app" in query.lower()
+        for label, query in queries
+        if label == "repair_summary_security"
+    )
+
+
+def test_candidate_recall_repair_keeps_generic_summarization_without_tail_facets() -> None:
+    debug = {
+        "fallback_reason": None,
+        "unresolved_slots": [],
+        "category_hints": ["SOURCE_SET_CHALLENGER_PROMOTED"],
+        "bundle_summary": {
+            "by_type": {"source_summary": 3},
+            "top_bundles": [
+                {"coverage_features": {"source_group_coherence": 1.0}}
+            ],
+        },
+        "source_pressure_merge": {
+            "decision": "source_pressure_merged",
+            "after_metrics": {
+                "displaced_high_confidence_count": 2,
+                "source_identity_count": 4,
+            },
+        },
+    }
+
+    queries = PithClient._beam_candidate_recall_repair_queries(
+        "Summarize how my probability concepts changed across the chats.",
+        "summarization",
+        debug,
+    )
+
+    assert [label for label, _query in queries] == [
         "repair_summary_start",
         "repair_summary_update",
         "repair_summary_detail",
@@ -2244,6 +2357,7 @@ def test_candidate_recall_repair_ignores_gold_fields_by_construction() -> None:
     sources = "\n".join(
         [
             inspect.getsource(PithClient._beam_candidate_recall_repair_trigger_reasons),
+            inspect.getsource(PithClient._beam_summarization_repair_queries),
             inspect.getsource(PithClient._beam_candidate_recall_repair_queries),
             inspect.getsource(PithClient._beam_repair_candidate_guard),
             inspect.getsource(PithClient._beam_source_context_facets),

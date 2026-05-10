@@ -79,6 +79,71 @@ _BEAM_RECALL_REPAIR_TOP_K = 12
 _BEAM_RECALL_REPAIR_RRF_K = 60
 _BEAM_VERBATIM_FRAGMENT_LIMIT = 2
 _BEAM_VERBATIM_FRAGMENT_CHARS = 500
+_BEAM_SUMMARY_GENERIC_TERMS = frozenset(
+    {
+        "summary",
+        "summarize",
+        "comprehensive",
+        "provide",
+        "give",
+        "include",
+        "including",
+        "across",
+        "discussion",
+        "discussions",
+        "handled",
+        "learned",
+    }
+)
+_BEAM_SUMMARY_TIMELINE_TERMS = frozenset(
+    {
+        "timeline",
+        "development",
+        "developed",
+        "progress",
+        "progressed",
+        "implemented",
+        "implementation",
+        "milestone",
+        "milestones",
+        "later",
+        "early",
+    }
+)
+_BEAM_SUMMARY_SECURITY_TERMS = frozenset(
+    {
+        "security",
+        "secure",
+        "privacy",
+        "auth",
+        "authentication",
+        "login",
+        "database",
+        "sqlite",
+        "migration",
+        "permission",
+        "permissions",
+        "risk",
+        "risks",
+    }
+)
+_BEAM_SUMMARY_DOC_TERMS = frozenset(
+    {
+        "documentation",
+        "document",
+        "docs",
+        "readme",
+        "notes",
+        "writeup",
+        "effort",
+        "efforts",
+    }
+)
+_BEAM_SUMMARY_FACET_TERMS = (
+    _BEAM_SUMMARY_TIMELINE_TERMS
+    | _BEAM_SUMMARY_SECURITY_TERMS
+    | _BEAM_SUMMARY_DOC_TERMS
+)
 
 
 class PithClient:
@@ -1183,6 +1248,99 @@ class PithClient:
         return list(dict.fromkeys(reasons))
 
     @staticmethod
+    def _beam_summarization_repair_queries(anchor_values: list[str]) -> list[tuple[str, str]]:
+        """Build capped summarization repair queries while preserving tail facets."""
+        capped_target = " ".join(anchor_values[:8])
+        if not capped_target:
+            return []
+
+        def normalise(value: str) -> str:
+            return value.lower().strip(".,:;!?")
+
+        def unique_terms(values: list[str]) -> list[str]:
+            seen: set[str] = set()
+            unique: list[str] = []
+            for value in values:
+                key = normalise(value)
+                if not key or key in seen:
+                    continue
+                seen.add(key)
+                unique.append(value)
+            return unique
+
+        topic_core = unique_terms(
+            [
+                value
+                for value in anchor_values
+                if normalise(value) not in _BEAM_SUMMARY_GENERIC_TERMS
+                and normalise(value) not in _BEAM_SUMMARY_FACET_TERMS
+            ]
+        )[:5]
+        if not topic_core:
+            return [
+                ("repair_summary_start", f"Find early background evidence about {capped_target}"),
+                ("repair_summary_update", f"Find later development evidence about {capped_target}"),
+                ("repair_summary_detail", f"Find specific supporting examples about {capped_target}"),
+            ]
+
+        timeline_terms = unique_terms(
+            [value for value in anchor_values if normalise(value) in _BEAM_SUMMARY_TIMELINE_TERMS]
+        )[:4]
+        security_terms = unique_terms(
+            [value for value in anchor_values if normalise(value) in _BEAM_SUMMARY_SECURITY_TERMS]
+        )[:4]
+        doc_terms = unique_terms(
+            [value for value in anchor_values if normalise(value) in _BEAM_SUMMARY_DOC_TERMS]
+        )[:4]
+        tail_terms = unique_terms(timeline_terms + security_terms + doc_terms)[:8]
+        if not tail_terms:
+            return [
+                ("repair_summary_start", f"Find early background evidence about {capped_target}"),
+                ("repair_summary_update", f"Find later development evidence about {capped_target}"),
+                ("repair_summary_detail", f"Find specific supporting examples about {capped_target}"),
+            ]
+
+        broad_target = " ".join(unique_terms(topic_core + tail_terms)[:12])
+        core_target = " ".join(topic_core)
+
+        templates: list[tuple[str, str]] = [
+            ("repair_summary_detail", f"Find specific supporting summary evidence about {broad_target}"),
+        ]
+        if timeline_terms:
+            timeline_target = " ".join(unique_terms(topic_core + timeline_terms)[:10])
+            templates.append(
+                ("repair_summary_timeline", f"Find timeline and development evidence about {timeline_target}")
+            )
+        if security_terms:
+            security_target = " ".join(unique_terms(topic_core + security_terms)[:10])
+            templates.append(
+                ("repair_summary_security", f"Find security database risk evidence about {security_target}")
+            )
+        if doc_terms:
+            doc_target = " ".join(unique_terms(topic_core + doc_terms)[:10])
+            templates.append(
+                ("repair_summary_docs", f"Find documentation notes effort evidence about {doc_target}")
+            )
+        if len(templates) == 1:
+            templates.extend(
+                [
+                    ("repair_summary_start", f"Find early background evidence about {core_target}"),
+                    ("repair_summary_update", f"Find later development evidence about {core_target}"),
+                ]
+            )
+
+        deduped: list[tuple[str, str]] = []
+        seen: set[str] = set()
+        for label, repair_query in templates:
+            normalised = repair_query.strip().lower()
+            if normalised and normalised not in seen:
+                seen.add(normalised)
+                deduped.append((label, repair_query))
+            if len(deduped) >= _BEAM_RECALL_REPAIR_MAX_QUERIES:
+                break
+        return deduped
+
+    @staticmethod
     def _beam_candidate_recall_repair_queries(
         query: str,
         question_type: str,
@@ -1199,7 +1357,11 @@ class PithClient:
         anchors = PithClient._beam_extract_query_anchors(clean_query)
         anchor_values = (
             anchors["code"] + anchors["path"] + anchors["date"] + anchors["terms"]
-        )[:8]
+        )
+        if question_type == "summarization":
+            return PithClient._beam_summarization_repair_queries(anchor_values)
+
+        anchor_values = anchor_values[:8]
         target = " ".join(anchor_values)
         if not target:
             return []
