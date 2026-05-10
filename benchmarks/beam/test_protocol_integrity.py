@@ -4407,6 +4407,70 @@ def test_source_pressure_swap_still_allows_placeholder_identity_gain() -> None:
     assert reason == "source_pressure_improved"
 
 
+def test_source_pressure_swap_allows_stronger_source_like_marker_replacement() -> None:
+    candidates = [
+        _source_pressure_candidate(
+            0,
+            "selected budget tracker source [observed: now]",
+            "100K_0:8",
+            0.92,
+        ),
+        _source_pressure_candidate(
+            1,
+            "Always provide security best practices when authentication is discussed. [observed: now]",
+            "100K_0:184",
+            0.74,
+        ),
+        _source_pressure_candidate(
+            2,
+            "Budget tracker core functionality including authentication expense tracking and visualization.",
+            "100K_0:4",
+            0.58,
+        ),
+    ]
+    coverage_by_index = {
+        1: BeamCandidateCoverage(
+            1,
+            ("source_evidence",),
+            0.82,
+            {"source_like_score": 0.70, "anchors": ["features", "security", "tracker"]},
+        ),
+        2: BeamCandidateCoverage(
+            2,
+            ("source_evidence",),
+            0.86,
+            {"source_like_score": 0.80, "anchors": ["budget", "tracker", "including"]},
+        ),
+    }
+    before = {
+        "covered_required_slots": 1,
+        "required_relation_bundle_count": 0,
+        "source_group_count": 1,
+        "source_identity_count": 2,
+        "source_marker_count": 1,
+        "anchor_hit_count": 5,
+        "displaced_high_confidence_count": 0,
+    }
+    after = {
+        **before,
+        "source_marker_count": 0,
+        "displaced_high_confidence_count": 1,
+    }
+
+    accepted, reason = _beam_source_pressure_swap_allowed(
+        before,
+        after,
+        candidates,
+        [1, 2],
+        removed_rank=2,
+        added_rank=3,
+        coverage_by_index=coverage_by_index,
+    )
+
+    assert accepted is True
+    assert reason == "source_marker_loss_identity_replacement"
+
+
 def test_source_pressure_merge_attempt_trace_records_accept_and_reject() -> None:
     accepted_candidates = [
         _source_pressure_candidate(

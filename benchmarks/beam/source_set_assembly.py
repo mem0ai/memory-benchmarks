@@ -18,6 +18,8 @@ MAX_SOURCE_PRESSURE_SWAP_ATTEMPTS = 80
 MAX_SOURCE_PRESSURE_ATTEMPTS_PER_CANDIDATE = 8
 MIN_REQUIRED_BUNDLE_IMPROVEMENT_SCORE = 0.7
 HIGH_CONFIDENCE_SOURCE_IDENTITY_PROTECTION_SCORE = 0.85
+SOURCE_LIKE_IDENTITY_REPLACEMENT_MIN_SCORE = 0.55
+SOURCE_LIKE_IDENTITY_REPLACEMENT_DELTA = 0.09
 SOURCE_SET_P95_TARGET_MS = 75.0
 BASELINE_PASSTHRU_REASON = "COMPILER_PASSTHRU_BASELINE_COVERS_REQUIRED_SLOTS"
 HIGH_WATER_FACTUAL_REASON = "high_water_factual_source_recovered"
@@ -1263,12 +1265,64 @@ def _beam_source_pressure_swap_allowed(
     removed_candidate = candidates[removed_index] if 0 <= removed_index < len(candidates) else {}
     removed_score = float(removed_candidate.get("score", 0.0) or 0.0)
     removed_identity = _source_identity_key(removed_candidate)
+    added_coverage = (
+        coverage_by_index.get(added_index)
+        if coverage_by_index is not None and 0 <= added_index < len(candidates)
+        else None
+    )
+    removed_coverage = (
+        coverage_by_index.get(removed_index)
+        if coverage_by_index is not None and 0 <= removed_index < len(candidates)
+        else None
+    )
+    added_anchors = (
+        (added_coverage.evidence_features.get("anchors", []) or [])
+        if added_coverage is not None
+        else []
+    )
+    removed_anchors = (
+        (removed_coverage.evidence_features.get("anchors", []) or [])
+        if removed_coverage is not None
+        else []
+    )
+    added_source_like = (
+        float(added_coverage.evidence_features.get("source_like_score", 0.0) or 0.0)
+        if added_coverage is not None
+        else 0.0
+    )
+    removed_source_like = (
+        float(removed_coverage.evidence_features.get("source_like_score", 0.0) or 0.0)
+        if removed_coverage is not None
+        else 0.0
+    )
+    source_like_identity_replacement = (
+        bool(added_identity)
+        and bool(removed_identity)
+        and added_score >= SOURCE_LIKE_IDENTITY_REPLACEMENT_MIN_SCORE
+        and removed_score < HIGH_CONFIDENCE_SOURCE_IDENTITY_PROTECTION_SCORE
+        and added_source_like
+        >= removed_source_like + SOURCE_LIKE_IDENTITY_REPLACEMENT_DELTA
+        and len(added_anchors) >= len(removed_anchors)
+        and after_metrics.get("covered_required_slots", 0)
+        >= before_metrics.get("covered_required_slots", 0)
+        and after_metrics.get("source_identity_count", 0)
+        >= before_metrics.get("source_identity_count", 0)
+        and after_metrics.get("source_group_count", 0)
+        >= before_metrics.get("source_group_count", 0)
+        and after_metrics.get("anchor_hit_count", 0)
+        >= before_metrics.get("anchor_hit_count", 0)
+        and after_metrics.get("source_marker_count", 0)
+        >= before_metrics.get("source_marker_count", 0) - 1
+        and after_metrics.get("required_relation_bundle_count", 0)
+        >= before_metrics.get("required_relation_bundle_count", 0)
+    )
     protected_identity_displacement = (
         bool(removed_identity)
         and removed_score >= HIGH_CONFIDENCE_SOURCE_IDENTITY_PROTECTION_SCORE
         and added_score < removed_score
         and not identity_improved
         and not required_bundle_improved
+        and not source_like_identity_replacement
     )
     candidate_value_improved = (
         coverage_by_index is not None
@@ -1285,21 +1339,6 @@ def _beam_source_pressure_swap_allowed(
             removed_rank,
             added_rank,
         )
-    )
-    added_coverage = (
-        coverage_by_index.get(added_index)
-        if coverage_by_index is not None and 0 <= added_index < len(candidates)
-        else None
-    )
-    added_anchors = (
-        (added_coverage.evidence_features.get("anchors", []) or [])
-        if added_coverage is not None
-        else []
-    )
-    added_source_like = (
-        float(added_coverage.evidence_features.get("source_like_score", 0.0) or 0.0)
-        if added_coverage is not None
-        else 0.0
     )
     identity_context_preserved = (
         bool(added_identity)
@@ -1326,7 +1365,7 @@ def _beam_source_pressure_swap_allowed(
         bool(added_identity)
         and not _source_marker_signal(added_candidate)
         and len(added_anchors) >= 1
-        and added_score >= 0.7
+        and (added_score >= 0.7 or source_like_identity_replacement)
         and after_metrics.get("covered_required_slots", 0)
         >= before_metrics.get("covered_required_slots", 0)
         and after_metrics.get("required_relation_bundle_count", 0)
@@ -1339,8 +1378,11 @@ def _beam_source_pressure_swap_allowed(
         == before_metrics.get("source_marker_count", 0) - 1
         and after_metrics.get("anchor_hit_count", 0)
         >= before_metrics.get("anchor_hit_count", 0)
-        and after_metrics.get("displaced_high_confidence_count", 0)
-        <= before_metrics.get("displaced_high_confidence_count", 0)
+        and (
+            after_metrics.get("displaced_high_confidence_count", 0)
+            <= before_metrics.get("displaced_high_confidence_count", 0)
+            or source_like_identity_replacement
+        )
     )
     relation_bundle_quality_preserved = (
         relation_bundle_count_delta < 0
@@ -1379,12 +1421,14 @@ def _beam_source_pressure_swap_allowed(
         0 <= removed_index < len(candidates)
         and float(candidates[removed_index].get("score", 0.0) or 0.0) >= 0.7
     )
-    if removed_high_confidence and not (identity_improved or anchor_hit_improved):
+    if removed_high_confidence and not (
+        identity_improved or anchor_hit_improved or source_like_identity_replacement
+    ):
         return False, "high_confidence_displacement_without_identity_gain"
     if (
         after_metrics["displaced_high_confidence_count"]
         > before_metrics["displaced_high_confidence_count"]
-        and not (identity_improved or anchor_hit_improved)
+        and not (identity_improved or anchor_hit_improved or source_like_identity_replacement)
     ):
         return False, "high_confidence_displacement_without_identity_gain"
     if anchor_hit_improved and not (identity_improved or marker_anchor_improved):
