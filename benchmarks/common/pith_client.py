@@ -1304,19 +1304,21 @@ class PithClient:
         core_target = " ".join(topic_core)
 
         templates: list[tuple[str, str]] = [
+            ("repair_summary_update", f"Find later development evidence about {capped_target}"),
             ("repair_summary_detail", f"Find specific supporting summary evidence about {broad_target}"),
         ]
         if timeline_terms:
             timeline_target = " ".join(unique_terms(topic_core + timeline_terms)[:10])
-            templates.append(
-                ("repair_summary_timeline", f"Find timeline and development evidence about {timeline_target}")
-            )
         if security_terms:
             security_target = " ".join(unique_terms(topic_core + security_terms)[:10])
             templates.append(
                 ("repair_summary_security", f"Find security database risk evidence about {security_target}")
             )
-        if doc_terms:
+        elif timeline_terms:
+            templates.append(
+                ("repair_summary_timeline", f"Find timeline and development evidence about {timeline_target}")
+            )
+        elif doc_terms:
             doc_target = " ".join(unique_terms(topic_core + doc_terms)[:10])
             templates.append(
                 ("repair_summary_docs", f"Find documentation notes effort evidence about {doc_target}")

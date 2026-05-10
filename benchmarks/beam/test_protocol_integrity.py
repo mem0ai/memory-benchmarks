@@ -2094,6 +2094,7 @@ def test_candidate_recall_repair_supports_summarization_source_pressure() -> Non
     )
 
     assert [label for label, _query in queries] == [
+        "repair_summary_update",
         "repair_summary_detail",
         "repair_summary_timeline",
     ]
@@ -2131,7 +2132,12 @@ def test_candidate_recall_repair_preserves_summarization_tail_facets() -> None:
     combined = " ".join(query.lower() for _label, query in queries)
 
     assert len(queries) <= pith_client_module._BEAM_RECALL_REPAIR_MAX_QUERIES
-    assert queries[0][0] == "repair_summary_detail"
+    assert [label for label, _query in queries] == [
+        "repair_summary_update",
+        "repair_summary_detail",
+        "repair_summary_security",
+    ]
+    assert "repair_summary_start" not in {label for label, _query in queries}
     assert "timeline" in combined
     assert "security" in combined
     assert "documentation" in combined
@@ -2171,6 +2177,11 @@ def test_candidate_recall_repair_preserves_security_database_topic_core() -> Non
     combined = " ".join(query.lower() for _label, query in queries)
 
     assert len(queries) <= pith_client_module._BEAM_RECALL_REPAIR_MAX_QUERIES
+    assert [label for label, _query in queries] == [
+        "repair_summary_update",
+        "repair_summary_detail",
+        "repair_summary_security",
+    ]
     assert "security" in combined
     assert "database" in combined
     assert all(
@@ -2178,6 +2189,72 @@ def test_candidate_recall_repair_preserves_security_database_topic_core() -> Non
         for label, query in queries
         if label == "repair_summary_security"
     )
+
+
+def test_candidate_recall_repair_uses_timeline_when_no_security_tail() -> None:
+    debug = {
+        "fallback_reason": None,
+        "unresolved_slots": [],
+        "category_hints": ["SOURCE_SET_CHALLENGER_PROMOTED"],
+        "bundle_summary": {
+            "by_type": {"source_summary": 3},
+            "top_bundles": [
+                {"coverage_features": {"source_group_coherence": 1.0}}
+            ],
+        },
+        "source_pressure_merge": {
+            "decision": "source_pressure_merged",
+            "after_metrics": {
+                "displaced_high_confidence_count": 2,
+                "source_identity_count": 4,
+            },
+        },
+    }
+
+    queries = PithClient._beam_candidate_recall_repair_queries(
+        "Summarize how my personal statement advice and feedback developed over time.",
+        "summarization",
+        debug,
+    )
+
+    assert [label for label, _query in queries] == [
+        "repair_summary_update",
+        "repair_summary_detail",
+        "repair_summary_timeline",
+    ]
+
+
+def test_candidate_recall_repair_uses_docs_when_only_docs_tail() -> None:
+    debug = {
+        "fallback_reason": None,
+        "unresolved_slots": [],
+        "category_hints": ["SOURCE_SET_CHALLENGER_PROMOTED"],
+        "bundle_summary": {
+            "by_type": {"source_summary": 3},
+            "top_bundles": [
+                {"coverage_features": {"source_group_coherence": 1.0}}
+            ],
+        },
+        "source_pressure_merge": {
+            "decision": "source_pressure_merged",
+            "after_metrics": {
+                "displaced_high_confidence_count": 2,
+                "source_identity_count": 4,
+            },
+        },
+    }
+
+    queries = PithClient._beam_candidate_recall_repair_queries(
+        "Summarize the budget tracker notes and documentation we discussed.",
+        "summarization",
+        debug,
+    )
+
+    assert [label for label, _query in queries] == [
+        "repair_summary_update",
+        "repair_summary_detail",
+        "repair_summary_docs",
+    ]
 
 
 def test_candidate_recall_repair_keeps_generic_summarization_without_tail_facets() -> None:
