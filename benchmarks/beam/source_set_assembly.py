@@ -17,6 +17,7 @@ MAX_SOURCE_PRESSURE_SCAN_CANDIDATES = 80
 MAX_SOURCE_PRESSURE_SWAP_ATTEMPTS = 80
 MAX_SOURCE_PRESSURE_ATTEMPTS_PER_CANDIDATE = 8
 MIN_REQUIRED_BUNDLE_IMPROVEMENT_SCORE = 0.7
+HIGH_CONFIDENCE_SOURCE_IDENTITY_PROTECTION_SCORE = 0.85
 SOURCE_SET_P95_TARGET_MS = 75.0
 BASELINE_PASSTHRU_REASON = "COMPILER_PASSTHRU_BASELINE_COVERS_REQUIRED_SLOTS"
 HIGH_WATER_FACTUAL_REASON = "high_water_factual_source_recovered"
@@ -1258,6 +1259,17 @@ def _beam_source_pressure_swap_allowed(
         and after_metrics.get("displaced_high_confidence_count", 0)
         <= before_metrics.get("displaced_high_confidence_count", 0)
     )
+    removed_index = int(removed_rank) - 1
+    removed_candidate = candidates[removed_index] if 0 <= removed_index < len(candidates) else {}
+    removed_score = float(removed_candidate.get("score", 0.0) or 0.0)
+    removed_identity = _source_identity_key(removed_candidate)
+    protected_identity_displacement = (
+        bool(removed_identity)
+        and removed_score >= HIGH_CONFIDENCE_SOURCE_IDENTITY_PROTECTION_SCORE
+        and added_score < removed_score
+        and not identity_improved
+        and not required_bundle_improved
+    )
     candidate_value_improved = (
         coverage_by_index is not None
         and after_metrics.get("source_marker_count", 0)
@@ -1349,6 +1361,8 @@ def _beam_source_pressure_swap_allowed(
     )
     if relation_bundle_count_delta < 0 and not relation_bundle_quality_preserved:
         return False, "required_relation_bundle_regression"
+    if protected_identity_displacement and not relation_bundle_quality_preserved:
+        return False, "high_confidence_identity_displacement_without_identity_gain"
     if not (
         identity_improved
         or marker_anchor_improved
@@ -1361,7 +1375,6 @@ def _beam_source_pressure_swap_allowed(
     ):
         return False, "source_pressure_not_improved"
 
-    removed_index = int(removed_rank) - 1
     removed_high_confidence = (
         0 <= removed_index < len(candidates)
         and float(candidates[removed_index].get("score", 0.0) or 0.0) >= 0.7

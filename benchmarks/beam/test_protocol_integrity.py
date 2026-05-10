@@ -4294,6 +4294,119 @@ def test_source_pressure_swap_rejects_candidate_value_with_high_confidence_regre
     assert reason == "source_pressure_not_improved"
 
 
+def test_source_pressure_swap_rejects_high_confidence_identity_without_identity_gain() -> None:
+    candidates = [
+        _source_pressure_candidate(0, "selected timeline source [observed: now]", "100K_0:10", 0.92),
+        _source_pressure_candidate(
+            1,
+            "selected account lockout source using Redis rate limiting.",
+            "100K_0:150",
+            0.86,
+        ),
+        _source_pressure_candidate(
+            2,
+            "security preference marker with extra anchor coverage [observed: now]",
+            "100K_0:184",
+            0.74,
+        ),
+    ]
+    coverage_by_index = {
+        1: BeamCandidateCoverage(
+            1,
+            ("source_evidence",),
+            0.80,
+            {"source_like_score": 0.55, "anchors": []},
+        ),
+        2: BeamCandidateCoverage(
+            2,
+            ("source_evidence",),
+            0.86,
+            {"source_like_score": 0.70, "anchors": ["features", "security"]},
+        ),
+    }
+    before = {
+        "covered_required_slots": 1,
+        "required_relation_bundle_count": 0,
+        "source_group_count": 1,
+        "source_identity_count": 2,
+        "source_marker_count": 1,
+        "anchor_hit_count": 4,
+        "displaced_high_confidence_count": 0,
+    }
+    after = {
+        **before,
+        "source_marker_count": 2,
+        "anchor_hit_count": 6,
+    }
+
+    accepted, reason = _beam_source_pressure_swap_allowed(
+        before,
+        after,
+        candidates,
+        [1, 2],
+        removed_rank=2,
+        added_rank=3,
+        coverage_by_index=coverage_by_index,
+    )
+
+    assert accepted is False
+    assert reason == "high_confidence_identity_displacement_without_identity_gain"
+
+
+def test_source_pressure_swap_still_allows_placeholder_identity_gain() -> None:
+    candidates = [
+        _source_pressure_candidate(0, "selected target Alpha [observed: now]", "100K_0:10", 0.90),
+        _source_pressure_candidate(1, "high score generic placeholder", "", 0.89),
+        _source_pressure_candidate(
+            2,
+            "late identified Alpha source with direct anchor evidence [observed: now]",
+            "100K_0:30",
+            0.74,
+        ),
+    ]
+    coverage_by_index = {
+        1: BeamCandidateCoverage(
+            1,
+            ("source_evidence",),
+            0.40,
+            {"source_like_score": 0.35, "anchors": []},
+        ),
+        2: BeamCandidateCoverage(
+            2,
+            ("source_evidence",),
+            0.86,
+            {"source_like_score": 0.75, "anchors": ["alpha", "evidence"]},
+        ),
+    }
+    before = {
+        "covered_required_slots": 1,
+        "required_relation_bundle_count": 0,
+        "source_group_count": 1,
+        "source_identity_count": 1,
+        "source_marker_count": 1,
+        "anchor_hit_count": 3,
+        "displaced_high_confidence_count": 0,
+    }
+    after = {
+        **before,
+        "source_identity_count": 2,
+        "anchor_hit_count": 5,
+    }
+
+    accepted, reason = _beam_source_pressure_swap_allowed(
+        before,
+        after,
+        candidates,
+        [1, 2],
+        removed_rank=2,
+        added_rank=3,
+        coverage_by_index=coverage_by_index,
+    )
+
+    assert accepted is True
+    assert reason == "source_pressure_improved"
+
+
 def test_source_pressure_merge_attempt_trace_records_accept_and_reject() -> None:
     accepted_candidates = [
         _source_pressure_candidate(
