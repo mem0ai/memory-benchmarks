@@ -1552,6 +1552,21 @@ def _source_pressure_placeholder_displacement_signal(
     return "none"
 
 
+def _source_pressure_followup_rank_value(
+    candidate: dict[str, Any],
+    coverage: BeamCandidateCoverage | None,
+    metric_delta: dict[str, int | float],
+) -> tuple[float, float, float, float]:
+    evidence_features = coverage.evidence_features if coverage else {}
+    anchors = evidence_features.get("anchors", []) or []
+    return (
+        float(evidence_features.get("source_like_score", 0.0) or 0.0),
+        float(metric_delta.get("anchor_hit_count", 0.0) or 0.0),
+        float(len(anchors)),
+        float(candidate.get("score", 0.0) or 0.0),
+    )
+
+
 def _source_pressure_attempt_trace_row(
     candidate_rank: int,
     removed_rank: int | None,
@@ -1650,9 +1665,12 @@ def merge_beam_late_source_pressure(
     accepted_added_ranks: set[int] = set()
     attempt_trace: list[dict[str, Any]] = []
     attempted_swaps = 0
+    followup_attempted_swaps = 0
     candidate_attempt_cap = max(0, int(candidate_attempt_limit))
 
-    for candidate_rank in pressure_candidates[: max(0, swap_attempt_limit)]:
+    for candidate_offset, candidate_rank in enumerate(
+        pressure_candidates[: max(0, swap_attempt_limit)]
+    ):
         if attempted_swaps >= swap_attempt_limit:
             if emit_attempt_trace:
                 attempt_trace.append(
@@ -1743,6 +1761,102 @@ def merge_beam_late_source_pressure(
                     }
                 )
                 accepted_added_ranks.add(candidate_rank)
+                if reason == "source_pressure_improved":
+                    best_followup: dict[str, Any] | None = None
+                    followup_candidate_attempts = 0
+                    for followup_rank in pressure_candidates[candidate_offset + 1 :]:
+                        if followup_candidate_attempts >= candidate_attempt_cap:
+                            break
+                        if followup_rank in accepted_added_ranks:
+                            continue
+                        followup_candidate_attempts += 1
+                        followup_attempted_swaps += 1
+                        followup_proposed = _beam_replace_rank(
+                            selected,
+                            candidate_rank,
+                            followup_rank,
+                        )
+                        followup_metrics = metrics_for(followup_proposed)
+                        followup_accepted, followup_reason = (
+                            _beam_source_pressure_swap_allowed(
+                                current_metrics,
+                                followup_metrics,
+                                candidates,
+                                selected,
+                                candidate_rank,
+                                followup_rank,
+                                coverage_by_index,
+                            )
+                        )
+                        followup_metric_delta = _source_pressure_metric_delta(
+                            current_metrics,
+                            followup_metrics,
+                        )
+                        followup_candidate_index = int(followup_rank) - 1
+                        followup_removed_index = int(candidate_rank) - 1
+                        followup_candidate_features = _source_pressure_rank_features(
+                            candidates[followup_candidate_index],
+                            coverage_by_index.get(followup_candidate_index),
+                        )
+                        followup_removed_features = _source_pressure_rank_features(
+                            candidates[followup_removed_index],
+                            coverage_by_index.get(followup_removed_index),
+                        )
+                        followup_placeholder_signal = (
+                            _source_pressure_placeholder_displacement_signal(
+                                followup_candidate_features,
+                                followup_removed_features,
+                                followup_reason,
+                                followup_metric_delta,
+                            )
+                        )
+                        if emit_attempt_trace:
+                            attempt_trace.append(
+                                _source_pressure_attempt_trace_row(
+                                    followup_rank,
+                                    candidate_rank,
+                                    followup_accepted,
+                                    followup_reason,
+                                    "followup_attempted",
+                                    current_metrics,
+                                    followup_metrics,
+                                    followup_candidate_features,
+                                    followup_removed_features,
+                                    followup_placeholder_signal,
+                                )
+                            )
+                        if not followup_accepted:
+                            rejected_reasons.append(followup_reason)
+                            continue
+                        if followup_reason != "source_marker_loss_identity_replacement":
+                            continue
+                        followup_value = _source_pressure_followup_rank_value(
+                            candidates[followup_candidate_index],
+                            coverage_by_index.get(followup_candidate_index),
+                            followup_metric_delta,
+                        )
+                        if (
+                            best_followup is None
+                            or followup_value > best_followup["value"]
+                        ):
+                            best_followup = {
+                                "rank": followup_rank,
+                                "reason": followup_reason,
+                                "proposed": followup_proposed,
+                                "metrics": followup_metrics,
+                                "value": followup_value,
+                            }
+                    if best_followup is not None:
+                        selected = best_followup["proposed"]
+                        current_metrics = best_followup["metrics"]
+                        accepted_swaps.append(
+                            {
+                                "removed_rank": candidate_rank,
+                                "added_rank": best_followup["rank"],
+                                "reason": best_followup["reason"],
+                            }
+                        )
+                        accepted_added_ranks.add(best_followup["rank"])
                 accepted_this_candidate = True
                 break
             rejected_reasons.append(reason)
@@ -1789,6 +1903,7 @@ def merge_beam_late_source_pressure(
             "candidate_attempt_limit": candidate_attempt_cap,
             "candidate_count": len(pressure_candidates),
             "attempted_swaps": attempted_swaps,
+            "followup_attempted_swaps": followup_attempted_swaps,
             "accepted_swaps": len(accepted_swaps),
             "accepted_swap_details": accepted_swaps,
             "rejected_reasons": rejected_reasons,

@@ -4471,6 +4471,67 @@ def test_source_pressure_swap_allows_stronger_source_like_marker_replacement() -
     assert reason == "source_marker_loss_identity_replacement"
 
 
+def test_source_pressure_merge_reconsiders_first_accepted_pressure_swap() -> None:
+    candidates = [
+        _source_pressure_candidate(
+            0,
+            "selected budget tracker source [observed: now]",
+            "100K_0:8",
+            0.92,
+        ),
+        _source_pressure_candidate(
+            1,
+            "selected docs timeline source [observed: now]",
+            "100K_0:150",
+            0.86,
+        ),
+        _source_pressure_candidate(2, "generic weak filler", "", 0.20),
+        _source_pressure_candidate(
+            3,
+            "security source detail [observed: now]",
+            "100K_0:184",
+            0.72,
+        ),
+        _source_pressure_candidate(
+            4,
+            "budget tracker core functionality authentication expense tracking visualization documentation",
+            "100K_0:4",
+            0.58,
+        ),
+    ]
+
+    merged = merge_beam_late_source_pressure(
+        candidates,
+        "summary budget tracker progressed features implemented development timeline security enhancements documentation efforts",
+        "summarization",
+        [1, 2, 3, 4, 5],
+        answer_window=3,
+        emit_attempt_trace=True,
+    )
+
+    debug = merged["debug"]
+    assert merged["selected_ordered_original_ranks"][:3] == [1, 2, 5]
+    assert debug["accepted_swap_details"] == [
+        {
+            "removed_rank": 3,
+            "added_rank": 4,
+            "reason": "source_pressure_improved",
+        },
+        {
+            "removed_rank": 4,
+            "added_rank": 5,
+            "reason": "source_marker_loss_identity_replacement",
+        },
+    ]
+    assert any(
+        row["candidate_rank"] == 5
+        and row["removed_rank"] == 4
+        and row["accepted"]
+        and row["limit_state"] == "followup_attempted"
+        for row in debug["attempt_trace"]
+    )
+
+
 def test_source_pressure_merge_attempt_trace_records_accept_and_reject() -> None:
     accepted_candidates = [
         _source_pressure_candidate(
