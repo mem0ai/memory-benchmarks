@@ -4433,7 +4433,7 @@ def test_source_pressure_swap_allows_stronger_source_like_marker_replacement() -
             1,
             ("source_evidence",),
             0.82,
-            {"source_like_score": 0.70, "anchors": ["features", "security", "tracker"]},
+            {"source_like_score": 0.75, "anchors": ["features", "security", "tracker"]},
         ),
         2: BeamCandidateCoverage(
             2,
