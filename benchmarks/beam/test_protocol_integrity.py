@@ -10,6 +10,7 @@ import sys
 import pytest
 
 from benchmarks.beam import replay_source_context_pack as replay_pack_module
+from benchmarks.beam import source_pressure_feature_discovery as feature_discovery_module
 from benchmarks.beam import source_set_assembly as source_set_module
 from benchmarks.beam.run import (
     _build_runner_question_inventory,
@@ -115,6 +116,82 @@ def test_flatten_source_chat_ids_handles_nested_shapes() -> None:
         "2",
         "3",
     ]
+
+
+def test_feature_discovery_reports_no_simple_separator_for_mixed_pairs() -> None:
+    rows = [
+        {
+            "delta_hits": -1,
+            "pairwise_comparisons": [
+                {
+                    "feature_results": {
+                        "anchor_count": "added_beats_lost_expected",
+                        "source_like_score": "lost_expected_beats_added",
+                        "score": "added_beats_lost_expected",
+                        "rank_preference": "lost_expected_beats_added",
+                    }
+                }
+            ],
+        },
+        {
+            "delta_hits": -1,
+            "pairwise_comparisons": [
+                {
+                    "feature_results": {
+                        "anchor_count": "tie",
+                        "source_like_score": "tie",
+                        "score": "added_beats_lost_expected",
+                        "rank_preference": "added_beats_lost_expected",
+                    }
+                }
+            ],
+        },
+    ]
+
+    summary = feature_discovery_module.summarize(rows)
+
+    assert summary["delta_hits_total"] == -2
+    assert summary["features_that_separate_all_losses"] == []
+    assert (
+        summary["verdict"]
+        == "no_simple_runtime_visible_candidate_feature_separates_losses"
+    )
+
+
+def test_feature_discovery_summary_accepts_universal_separator() -> None:
+    rows = [
+        {
+            "delta_hits": -1,
+            "pairwise_comparisons": [
+                {
+                    "feature_results": {
+                        "anchor_count": "lost_expected_beats_added",
+                        "source_like_score": "lost_expected_beats_added",
+                        "score": "tie",
+                        "rank_preference": "added_beats_lost_expected",
+                    }
+                }
+            ],
+        },
+        {
+            "delta_hits": -1,
+            "pairwise_comparisons": [
+                {
+                    "feature_results": {
+                        "anchor_count": "lost_expected_beats_added",
+                        "source_like_score": "added_beats_lost_expected",
+                        "score": "added_beats_lost_expected",
+                        "rank_preference": "added_beats_lost_expected",
+                    }
+                }
+            ],
+        },
+    ]
+
+    summary = feature_discovery_module.summarize(rows)
+
+    assert summary["features_that_separate_all_losses"] == ["anchor_count"]
+    assert summary["verdict"] == "candidate_feature_found"
 
 
 def _selector_guard_dataset() -> dict:
