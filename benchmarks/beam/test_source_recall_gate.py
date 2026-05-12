@@ -381,7 +381,74 @@ def test_knowledge_update_scoring_applies_explicit_direct_update_extractor() -> 
 
     assert cutoff["generated_answer"] == "12 books by March 1"
     assert cutoff["answer_trace"]["knowledge_update_direct_update_extractor"] == {
-        "strategy": "explicit_update_verb_to_value_v1",
+        "strategy": "explicit_update_verb_scope_matched_v2",
         "pre_extractor_answer": "10 books.",
         "postprocessed_answer": "12 books by March 1",
+        "candidate_pool": "retrieval_candidates",
+        "question_scope": "reading_challenge",
+        "retrieval_rank": 2,
+        "beam_source_key": "100K_12:136",
+        "beam_source_turn_id": "136",
+    }
+
+
+def test_knowledge_update_extractor_rejects_cross_scope_monthly_budget_false_positive() -> None:
+    # ADVERSARIAL-FP: a naive latest-budget extractor picks the April-June
+    # allocation even though the question asks for the monthly budget.
+    answerer = _SequenceAnswerer(
+        [
+            "ANSWER: $35 per month.",
+            "ANSWER: $35 per month.",
+        ]
+    )
+    result = {
+        "question_id": "q11",
+        "question_type": "knowledge_update",
+        "question": "What is my monthly budget for books and subscriptions?",
+        "rubric": ["LLM response should state: $50"],
+        "retrieval": {
+            "search_results": [
+                {
+                    "memory": (
+                        "I've increased my April-June book budget to $75, "
+                        "which is a bit more than my previous budgets."
+                    ),
+                    "score": 0.99,
+                    "created_at": "2024-03-15T00:00:00Z",
+                    "beam_source_key": "100K_12:304",
+                    "beam_source_turn_id": "304",
+                },
+                {
+                    "memory": (
+                        "I'm looking to spend my increased January book budget "
+                        "of $50 on a new series."
+                    ),
+                    "score": 0.50,
+                    "created_at": "2024-01-20T00:00:00Z",
+                    "beam_source_key": "100K_12:204",
+                    "beam_source_turn_id": "204",
+                },
+            ]
+        },
+        "source_diagnostics": {
+            "answer_cutoff": "top_10",
+            "retrieval_root_cause": "RANKED_BELOW_ANSWER_CUTOFF",
+        },
+    }
+
+    scored = asyncio.run(
+        score_question_candidates(result, answerer, _FixedJudge(), [10], logger=None)
+    )
+    cutoff = scored["cutoff_results"]["top_10"]
+
+    assert cutoff["generated_answer"] == "$50"
+    assert cutoff["answer_trace"]["knowledge_update_direct_update_extractor"] == {
+        "strategy": "explicit_update_verb_scope_matched_v2",
+        "pre_extractor_answer": "$35 per month.",
+        "postprocessed_answer": "$50",
+        "candidate_pool": "retrieval_candidates",
+        "question_scope": "monthly_budget",
+        "retrieval_rank": 2,
+        "beam_source_key": "100K_12:204",
+        "beam_source_turn_id": "204",
     }

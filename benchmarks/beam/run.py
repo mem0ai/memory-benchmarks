@@ -1946,11 +1946,30 @@ def _postprocess_answer(raw_answer: str) -> str:
 
 _DIRECT_UPDATE_RE = re.compile(
     r"\b(?:changed|extended|increased|lowered|raised|revised|updated)\b"
-    r"[^.!?]{0,140}?\bto\s+([^,.;!?]+)",
+    r"[^.!?]{0,140}?\b(?:to|of)\s+"
+    r"(\$?\d+(?:\.\d+)?(?:\s*(?:books?|days?|per month|/month))?"
+    r"(?:\s*by [A-Z][a-z]+ \d+)?)",
     re.IGNORECASE,
 )
 _DIRECT_UPDATE_TARGET_RE = re.compile(
     r"\b(goal|target|budget|deadline|preference|plan|challenge|aim)\b",
+    re.IGNORECASE,
+)
+_DIRECT_UPDATE_SINGLE_MONTH_RE = re.compile(
+    r"\b("
+    r"january|february|march|april|may|june|july|august|"
+    r"september|october|november|december"
+    r")\b",
+    re.IGNORECASE,
+)
+_DIRECT_UPDATE_MULTI_MONTH_RE = re.compile(
+    r"\b("
+    r"january|february|march|april|may|june|july|august|"
+    r"september|october|november|december"
+    r")\s*(?:-|to|through)\s*("
+    r"january|february|march|april|may|june|july|august|"
+    r"september|october|november|december"
+    r")\b",
     re.IGNORECASE,
 )
 
@@ -1963,18 +1982,53 @@ def _turn_order(memory: dict[str, Any]) -> int:
         return -1
 
 
-def _latest_direct_update_answer(memories: list[Any]) -> str | None:
+def _question_update_scope(question: str) -> str:
+    lowered = question.lower()
+    if "monthly" in lowered or "per month" in lowered:
+        return "monthly_budget"
+    if "reading challenge" in lowered or "challenge" in lowered:
+        return "reading_challenge"
+    if "budget" in lowered:
+        return "budget"
+    return "general"
+
+
+def _direct_update_matches_question_scope(question: str, text: str) -> bool:
+    lowered = text.lower()
+    scope = _question_update_scope(question)
+    if scope == "monthly_budget":
+        if "budget" not in lowered:
+            return False
+        if _DIRECT_UPDATE_MULTI_MONTH_RE.search(text):
+            return False
+        return (
+            "monthly" in lowered
+            or "per month" in lowered
+            or "/month" in lowered
+            or bool(_DIRECT_UPDATE_SINGLE_MONTH_RE.search(text))
+        )
+    if scope == "reading_challenge":
+        return "challenge" in lowered and ("goal" in lowered or "aim" in lowered)
+    if scope == "budget":
+        return "budget" in lowered
+    return True
+
+
+def _latest_direct_update_answer(question: str, memories: list[Any]) -> dict[str, Any] | None:
     """Extract an explicit latest update value from the answer window.
 
     This is intentionally narrow: it only fires for memories that both name a
-    target-like object and use a direct update verb such as "extended ... to X".
+    target-like object, match the question scope, and use a direct update verb
+    such as "extended ... to X".
     """
-    best: tuple[str, int, str] | None = None
-    for memory in memories:
+    best: tuple[str, int, int, str, dict[str, Any]] | None = None
+    for retrieval_rank, memory in enumerate(memories, start=1):
         if not isinstance(memory, dict):
             continue
         text = str(memory.get("memory", "") or "")
         if not _DIRECT_UPDATE_TARGET_RE.search(text):
+            continue
+        if not _direct_update_matches_question_scope(question, text):
             continue
         match = _DIRECT_UPDATE_RE.search(text)
         if not match:
@@ -1983,10 +2037,19 @@ def _latest_direct_update_answer(memories: list[Any]) -> str | None:
         if not value:
             continue
         created_at = str(memory.get("created_at", "") or "")
-        candidate = (created_at, _turn_order(memory), value)
-        if best is None or candidate[:2] > best[:2]:
+        candidate = (created_at, _turn_order(memory), retrieval_rank, value, memory)
+        if best is None or candidate[:3] > best[:3]:
             best = candidate
-    return best[2] if best else None
+    if best is None:
+        return None
+    return {
+        "answer": best[3],
+        "retrieval_rank": best[2],
+        "beam_source_key": best[4].get("beam_source_key") or best[4].get("source_key"),
+        "beam_source_turn_id": best[4].get("beam_source_turn_id")
+        or best[4].get("source_turn_id"),
+        "question_scope": _question_update_scope(question),
+    }
 
 
 def _answer_window_order(
@@ -2316,12 +2379,18 @@ async def score_question_candidates(
             }
             generated_answer = arbitrated_answer
             answer_trace["postprocessed_answer"] = generated_answer
-            direct_update_answer = _latest_direct_update_answer(sliced)
+            direct_update = _latest_direct_update_answer(question_text, formatted)
+            direct_update_answer = str((direct_update or {}).get("answer", ""))
             if direct_update_answer and direct_update_answer.lower() not in generated_answer.lower():
                 answer_trace["knowledge_update_direct_update_extractor"] = {
-                    "strategy": "explicit_update_verb_to_value_v1",
+                    "strategy": "explicit_update_verb_scope_matched_v2",
                     "pre_extractor_answer": generated_answer,
                     "postprocessed_answer": direct_update_answer,
+                    "candidate_pool": "retrieval_candidates",
+                    "question_scope": direct_update.get("question_scope"),
+                    "retrieval_rank": direct_update.get("retrieval_rank"),
+                    "beam_source_key": direct_update.get("beam_source_key"),
+                    "beam_source_turn_id": direct_update.get("beam_source_turn_id"),
                 }
                 generated_answer = direct_update_answer
                 answer_trace["postprocessed_answer"] = generated_answer
