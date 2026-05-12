@@ -52,6 +52,7 @@ from benchmarks.beam.source_set_assembly import (
     _challenger_beats_baseline,
     _beam_late_source_pressure_candidates,
     _beam_source_pressure_swap_allowed,
+    _source_pressure_guarded_best_decision,
     _source_pressure_placeholder_displacement_signal,
     _source_pressure_candidate_value,
     _source_pressure_rank_features,
@@ -4671,6 +4672,96 @@ def test_source_pressure_merge_reconsiders_first_accepted_pressure_swap() -> Non
     )
 
 
+def test_source_pressure_guarded_best_blocks_plan_metric_regression() -> None:
+    candidates = [
+        _source_pressure_candidate(0, "selected source [observed: now]", "100K_0:10"),
+        _source_pressure_candidate(1, "late source [observed: now]", "100K_0:20"),
+    ]
+
+    allowed, reason, comparison = _source_pressure_guarded_best_decision(
+        {
+            "after_metrics": {
+                "source_identity_count": 2,
+                "source_group_count": 1,
+                "covered_required_slots": 1,
+                "required_relation_bundle_count": 1,
+                "source_marker_count": 2,
+                "anchor_hit_count": 3,
+                "displaced_high_confidence_count": 0,
+            },
+            "accepted_swap_details": [
+                {"removed_rank": 2, "added_rank": 1, "reason": "source_pressure_improved"}
+            ],
+        },
+        {
+            "after_metrics": {
+                "source_identity_count": 2,
+                "source_group_count": 1,
+                "covered_required_slots": 1,
+                "required_relation_bundle_count": 1,
+                "source_marker_count": 1,
+                "anchor_hit_count": 4,
+                "displaced_high_confidence_count": 0,
+            },
+            "accepted_swap_details": [
+                {"removed_rank": 1, "added_rank": 2, "reason": "source_pressure_improved"}
+            ],
+        },
+        candidates,
+        {},
+    )
+
+    assert allowed is False
+    assert reason == "best_plan_metric_regression"
+    assert comparison["regressions"] == {
+        "source_marker_count": {"first": 2, "best": 1}
+    }
+
+
+def test_source_pressure_guarded_best_allows_strict_runtime_visible_improvement() -> None:
+    candidates = [
+        _source_pressure_candidate(0, "selected source [observed: now]", "100K_0:10"),
+        _source_pressure_candidate(1, "strong late source [observed: now]", "100K_0:20"),
+    ]
+
+    allowed, reason, comparison = _source_pressure_guarded_best_decision(
+        {
+            "after_metrics": {
+                "source_identity_count": 1,
+                "source_group_count": 1,
+                "covered_required_slots": 1,
+                "required_relation_bundle_count": 1,
+                "source_marker_count": 1,
+                "anchor_hit_count": 1,
+                "displaced_high_confidence_count": 0,
+            },
+            "accepted_swap_details": [
+                {"removed_rank": 2, "added_rank": 1, "reason": "source_pressure_improved"}
+            ],
+        },
+        {
+            "after_metrics": {
+                "source_identity_count": 2,
+                "source_group_count": 1,
+                "covered_required_slots": 1,
+                "required_relation_bundle_count": 1,
+                "source_marker_count": 1,
+                "anchor_hit_count": 2,
+                "displaced_high_confidence_count": 0,
+            },
+            "accepted_swap_details": [
+                {"removed_rank": 1, "added_rank": 2, "reason": "source_pressure_improved"}
+            ],
+        },
+        candidates,
+        {},
+    )
+
+    assert allowed is True
+    assert reason == "best_plan_runtime_visible_improvement"
+    assert comparison["regressions"] == {}
+
+
 def test_source_pressure_merge_attempt_trace_records_accept_and_reject() -> None:
     accepted_candidates = [
         _source_pressure_candidate(
@@ -4938,6 +5029,7 @@ def test_source_pressure_merge_runtime_sources_exclude_gold_fields() -> None:
             inspect.getsource(_source_pressure_placeholder_displacement_signal),
             inspect.getsource(_beam_late_source_pressure_candidates),
             inspect.getsource(_beam_source_pressure_swap_allowed),
+            inspect.getsource(_source_pressure_guarded_best_decision),
             inspect.getsource(merge_beam_late_source_pressure),
             inspect.getsource(PithClient.search),
         ]

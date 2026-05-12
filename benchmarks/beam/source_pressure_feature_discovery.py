@@ -93,6 +93,7 @@ def analyze_evaluation(evaluation: dict[str, Any], answer_window: int = 10) -> d
         answer_window,
     )
 
+    modes = ("first_accepted", "best_primary_once", "best_primary_once_guarded")
     replays = {
         mode: replay_evaluation(
             evaluation,
@@ -102,7 +103,7 @@ def analyze_evaluation(evaluation: dict[str, Any], answer_window: int = 10) -> d
             emit_source_pressure_attempt_trace=True,
             source_pressure_primary_arbitration=mode,
         )
-        for mode in ("first_accepted", "best_primary_once")
+        for mode in modes
     }
     selected_by_mode: dict[str, set[int]] = {}
     for mode, replay in replays.items():
@@ -161,8 +162,18 @@ def analyze_evaluation(evaluation: dict[str, Any], answer_window: int = 10) -> d
         "replay_surface": replay_surface,
         "first_after": replays["first_accepted"]["after"],
         "best_after": replays["best_primary_once"]["after"],
+        "guarded_after": replays["best_primary_once_guarded"]["after"],
         "delta_hits": int(replays["best_primary_once"]["after"]["source_hits"])
         - int(replays["first_accepted"]["after"]["source_hits"]),
+        "guarded_delta_hits": int(
+            replays["best_primary_once_guarded"]["after"]["source_hits"]
+        )
+        - int(replays["first_accepted"]["after"]["source_hits"]),
+        "guarded_best_decision": (
+            (replays["best_primary_once_guarded"].get("debug") or {})
+            .get("source_pressure_merge", {})
+            .get("guarded_best_decision", {})
+        ),
         "lost_expected": lost_expected,
         "gained_expected": gained_expected,
         "best_added_non_expected": best_added,
@@ -195,6 +206,9 @@ def summarize(rows: list[dict[str, Any]]) -> dict[str, Any]:
         "row_count": len(rows),
         "pairwise_loss_pair_count": pair_count,
         "delta_hits_total": sum(int(row["delta_hits"]) for row in rows),
+        "guarded_delta_hits_total": sum(
+            int(row.get("guarded_delta_hits", 0)) for row in rows
+        ),
         "feature_totals": feature_totals,
         "features_that_separate_all_losses": features_that_separate_all_losses,
         "verdict": (

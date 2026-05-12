@@ -1598,6 +1598,73 @@ def _source_pressure_plan_value(
     )
 
 
+def _source_pressure_guarded_best_decision(
+    first_debug: dict[str, Any],
+    best_debug: dict[str, Any],
+    candidates: list[dict[str, Any]],
+    coverage_by_index: dict[int, BeamCandidateCoverage],
+) -> tuple[bool, str, dict[str, Any]]:
+    """Decide whether a best-plan replay may replace first-accepted output."""
+    first_after = first_debug.get("after_metrics") or {}
+    best_after = best_debug.get("after_metrics") or {}
+    first_swaps = list(first_debug.get("accepted_swap_details") or [])
+    best_swaps = list(best_debug.get("accepted_swap_details") or [])
+    first_value = _source_pressure_plan_value(
+        first_after,
+        first_swaps,
+        candidates,
+        coverage_by_index,
+    )
+    best_value = _source_pressure_plan_value(
+        best_after,
+        best_swaps,
+        candidates,
+        coverage_by_index,
+    )
+    non_regression_keys = (
+        "source_identity_count",
+        "source_group_count",
+        "covered_required_slots",
+        "required_relation_bundle_count",
+        "source_marker_count",
+        "anchor_hit_count",
+    )
+    regressions = {
+        key: {
+            "first": first_after.get(key, 0),
+            "best": best_after.get(key, 0),
+        }
+        for key in non_regression_keys
+        if float(best_after.get(key, 0) or 0) < float(first_after.get(key, 0) or 0)
+    }
+    displaced_delta = float(best_after.get("displaced_high_confidence_count", 0) or 0) - float(
+        first_after.get("displaced_high_confidence_count", 0) or 0
+    )
+    marker_replacement_delta = best_value[6] - first_value[6]
+    final_source_like_delta = best_value[8] - first_value[8]
+    comparison = {
+        "first_value": list(first_value),
+        "best_value": list(best_value),
+        "regressions": regressions,
+        "displaced_high_confidence_delta": round(displaced_delta, 6),
+        "marker_replacement_delta": round(marker_replacement_delta, 6),
+        "final_source_like_delta": round(final_source_like_delta, 6),
+    }
+    if not best_swaps:
+        return False, "best_plan_no_swaps", comparison
+    if regressions:
+        return False, "best_plan_metric_regression", comparison
+    if displaced_delta > 0:
+        return False, "best_plan_displaces_more_high_confidence", comparison
+    if marker_replacement_delta < 0:
+        return False, "best_plan_marker_replacement_regression", comparison
+    if final_source_like_delta < 0:
+        return False, "best_plan_final_source_like_regression", comparison
+    if best_value <= first_value:
+        return False, "best_plan_not_runtime_visible_improvement", comparison
+    return True, "best_plan_runtime_visible_improvement", comparison
+
+
 def _source_pressure_attempt_trace_row(
     candidate_rank: int,
     removed_rank: int | None,
@@ -1648,7 +1715,11 @@ def merge_beam_late_source_pressure(
     primary_arbitration: str = "first_accepted",
 ) -> dict[str, Any]:
     """Apply bounded, slot-preserving late source-pressure swaps."""
-    if primary_arbitration not in {"first_accepted", "best_primary_once"}:
+    if primary_arbitration not in {
+        "first_accepted",
+        "best_primary_once",
+        "best_primary_once_guarded",
+    }:
         raise ValueError(f"unknown source-pressure primary arbitration: {primary_arbitration}")
     selected = [
         rank
@@ -1701,6 +1772,73 @@ def merge_beam_late_source_pressure(
     attempted_swaps = 0
     followup_attempted_swaps = 0
     candidate_attempt_cap = max(0, int(candidate_attempt_limit))
+
+    if primary_arbitration == "best_primary_once_guarded":
+        first_result = merge_beam_late_source_pressure(
+            candidates,
+            query,
+            question_type,
+            selected_ordered_original_ranks,
+            answer_window,
+            facets,
+            scan_limit=scan_limit,
+            swap_attempt_limit=swap_attempt_limit,
+            candidate_attempt_limit=candidate_attempt_limit,
+            emit_attempt_trace=emit_attempt_trace,
+            primary_arbitration="first_accepted",
+        )
+        best_result = merge_beam_late_source_pressure(
+            candidates,
+            query,
+            question_type,
+            selected_ordered_original_ranks,
+            answer_window,
+            facets,
+            scan_limit=scan_limit,
+            swap_attempt_limit=swap_attempt_limit,
+            candidate_attempt_limit=candidate_attempt_limit,
+            emit_attempt_trace=emit_attempt_trace,
+            primary_arbitration="best_primary_once",
+        )
+        allow_best, guard_reason, comparison = _source_pressure_guarded_best_decision(
+            first_result["debug"],
+            best_result["debug"],
+            candidates,
+            coverage_by_index,
+        )
+        chosen = best_result if allow_best else first_result
+        chosen_debug = dict(chosen["debug"])
+        chosen_debug["primary_arbitration"] = primary_arbitration
+        chosen_debug["guarded_best_decision"] = {
+            "decision": "best_primary_once_promoted"
+            if allow_best
+            else "first_accepted_preserved",
+            "reason": guard_reason,
+            "comparison": comparison,
+            "first_accepted": {
+                "decision": first_result["debug"].get("decision"),
+                "accepted_swaps": first_result["debug"].get("accepted_swaps"),
+                "after_metrics": first_result["debug"].get("after_metrics"),
+                "accepted_swap_details": first_result["debug"].get(
+                    "accepted_swap_details"
+                ),
+            },
+            "best_primary_once": {
+                "decision": best_result["debug"].get("decision"),
+                "accepted_swaps": best_result["debug"].get("accepted_swaps"),
+                "after_metrics": best_result["debug"].get("after_metrics"),
+                "accepted_swap_details": best_result["debug"].get(
+                    "accepted_swap_details"
+                ),
+            },
+            "used_gold": False,
+        }
+        return {
+            "selected_ordered_original_ranks": chosen[
+                "selected_ordered_original_ranks"
+            ],
+            "debug": chosen_debug,
+        }
 
     if primary_arbitration == "best_primary_once":
         best_plan: dict[str, Any] | None = None
