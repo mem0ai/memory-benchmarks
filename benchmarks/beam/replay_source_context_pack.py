@@ -1859,7 +1859,12 @@ def main() -> None:
     parser.add_argument("--disable-beam-source-pressure-merge", action="store_true")
     parser.add_argument(
         "--source-pressure-primary-arbitration",
-        choices=("first_accepted", "best_primary_once", "best_primary_once_guarded"),
+        choices=(
+            "first_accepted",
+            "best_primary_once",
+            "best_primary_once_guarded",
+            "best_primary_once_guarded_late_rank_rescue",
+        ),
         default="first_accepted",
     )
     parser.add_argument("--min-after-hits", default=None, type=int)

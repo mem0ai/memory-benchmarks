@@ -1665,6 +1665,37 @@ def _source_pressure_guarded_best_decision(
     return True, "best_plan_runtime_visible_improvement", comparison
 
 
+def _source_pressure_late_rank_rescue_decision(
+    first_debug: dict[str, Any],
+    best_debug: dict[str, Any],
+    *,
+    answer_window: int,
+    rank_threshold: int = 25,
+) -> tuple[bool, dict[str, Any]]:
+    """Allow a narrow experimental rescue for late best-only source candidates."""
+    first_ranks = [
+        int(rank)
+        for rank in (first_debug.get("selected_ordered_original_ranks") or [])[
+            :answer_window
+        ]
+    ]
+    best_ranks = [
+        int(rank)
+        for rank in (best_debug.get("selected_ordered_original_ranks") or [])[
+            :answer_window
+        ]
+    ]
+    first_rank_set = set(first_ranks)
+    best_only_ranks = sorted(rank for rank in best_ranks if rank not in first_rank_set)
+    eligible_ranks = [rank for rank in best_only_ranks if rank > rank_threshold]
+    allowed = bool(best_only_ranks) and len(eligible_ranks) == len(best_only_ranks)
+    return allowed, {
+        "rank_threshold": rank_threshold,
+        "best_only_ranks": best_only_ranks,
+        "eligible_ranks": eligible_ranks,
+    }
+
+
 def _source_pressure_attempt_trace_row(
     candidate_rank: int,
     removed_rank: int | None,
@@ -1719,6 +1750,7 @@ def merge_beam_late_source_pressure(
         "first_accepted",
         "best_primary_once",
         "best_primary_once_guarded",
+        "best_primary_once_guarded_late_rank_rescue",
     }:
         raise ValueError(f"unknown source-pressure primary arbitration: {primary_arbitration}")
     selected = [
@@ -1773,7 +1805,10 @@ def merge_beam_late_source_pressure(
     followup_attempted_swaps = 0
     candidate_attempt_cap = max(0, int(candidate_attempt_limit))
 
-    if primary_arbitration == "best_primary_once_guarded":
+    if primary_arbitration in {
+        "best_primary_once_guarded",
+        "best_primary_once_guarded_late_rank_rescue",
+    }:
         first_result = merge_beam_late_source_pressure(
             candidates,
             query,
@@ -1806,6 +1841,25 @@ def merge_beam_late_source_pressure(
             candidates,
             coverage_by_index,
         )
+        late_rank_rescue: dict[str, Any] | None = None
+        if (
+            not allow_best
+            and primary_arbitration == "best_primary_once_guarded_late_rank_rescue"
+        ):
+            rescue_allowed, rescue_debug = _source_pressure_late_rank_rescue_decision(
+                first_result["debug"],
+                best_result["debug"],
+                answer_window=answer_window,
+            )
+            late_rank_rescue = {
+                "decision": "best_primary_once_promoted_by_late_rank_rescue"
+                if rescue_allowed
+                else "late_rank_rescue_not_eligible",
+                **rescue_debug,
+            }
+            if rescue_allowed:
+                allow_best = True
+                guard_reason = "best_plan_late_rank_rescue"
         chosen = best_result if allow_best else first_result
         chosen_debug = dict(chosen["debug"])
         chosen_debug["primary_arbitration"] = primary_arbitration
@@ -1815,6 +1869,13 @@ def merge_beam_late_source_pressure(
             else "first_accepted_preserved",
             "reason": guard_reason,
             "comparison": comparison,
+            **(
+                {
+                    "late_rank_rescue": late_rank_rescue,
+                }
+                if late_rank_rescue is not None
+                else {}
+            ),
             "first_accepted": {
                 "decision": first_result["debug"].get("decision"),
                 "accepted_swaps": first_result["debug"].get("accepted_swaps"),

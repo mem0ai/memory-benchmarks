@@ -53,6 +53,7 @@ from benchmarks.beam.source_set_assembly import (
     _beam_late_source_pressure_candidates,
     _beam_source_pressure_swap_allowed,
     _source_pressure_guarded_best_decision,
+    _source_pressure_late_rank_rescue_decision,
     _source_pressure_placeholder_displacement_signal,
     _source_pressure_candidate_value,
     _source_pressure_rank_features,
@@ -3344,6 +3345,67 @@ def test_source_pressure_merge_rejects_unknown_primary_arbitration() -> None:
             answer_window=1,
             primary_arbitration="gold_oracle",
         )
+
+
+def test_source_pressure_late_rank_rescue_requires_all_best_only_ranks_late() -> None:
+    first_debug = {"selected_ordered_original_ranks": [1, 2, 3, 4, 5]}
+    best_debug = {"selected_ordered_original_ranks": [1, 2, 3, 4, 26]}
+
+    allowed, debug = _source_pressure_late_rank_rescue_decision(
+        first_debug,
+        best_debug,
+        answer_window=5,
+    )
+
+    assert allowed is True
+    assert debug["eligible_ranks"] == [26]
+    assert debug["best_only_ranks"] == [26]
+
+
+def test_source_pressure_late_rank_rescue_rejects_non_late_best_only_rank() -> None:
+    first_debug = {"selected_ordered_original_ranks": [1, 2, 3, 4, 5]}
+    best_debug = {"selected_ordered_original_ranks": [1, 2, 3, 4, 25]}
+
+    allowed, debug = _source_pressure_late_rank_rescue_decision(
+        first_debug,
+        best_debug,
+        answer_window=5,
+    )
+
+    assert allowed is False
+    assert debug["eligible_ranks"] == []
+    assert debug["best_only_ranks"] == [25]
+
+
+def test_source_pressure_late_rank_rescue_rejects_mixed_best_only_ranks() -> None:
+    first_debug = {"selected_ordered_original_ranks": [1, 2, 3, 4, 5]}
+    best_debug = {"selected_ordered_original_ranks": [1, 2, 3, 24, 26]}
+
+    allowed, debug = _source_pressure_late_rank_rescue_decision(
+        first_debug,
+        best_debug,
+        answer_window=5,
+    )
+
+    assert allowed is False
+    assert debug["eligible_ranks"] == [26]
+    assert debug["best_only_ranks"] == [24, 26]
+
+
+def test_source_pressure_merge_accepts_late_rank_rescue_arbitration_name() -> None:
+    merged = merge_beam_late_source_pressure(
+        [_source_pressure_candidate(0, "generic", "", 0.20)],
+        "generic query",
+        "summarization",
+        [1],
+        answer_window=1,
+        primary_arbitration="best_primary_once_guarded_late_rank_rescue",
+    )
+
+    assert merged["debug"]["primary_arbitration"] == (
+        "best_primary_once_guarded_late_rank_rescue"
+    )
+    assert merged["debug"]["used_gold"] is False
 
 
 def test_source_pressure_merge_rejects_late_anchor_without_source_signal() -> None:
