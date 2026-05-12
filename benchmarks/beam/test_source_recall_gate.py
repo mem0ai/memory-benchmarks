@@ -5,6 +5,7 @@ import asyncio
 from benchmarks.beam.run import (
     evaluate_source_recall_gate,
     process_question,
+    retrieve_question_candidates,
     score_question_candidates,
 )
 
@@ -175,6 +176,14 @@ class _FakeMem0:
         return [{"memory": "alpha source evidence", "score": 1.0, "id": "m1"}]
 
 
+class _StaticMem0:
+    def __init__(self, results: list[dict]) -> None:
+        self.results = results
+
+    async def search(self, *args, **kwargs):
+        return list(self.results)
+
+
 class _NoPaidAnswerer:
     async def generate(self, *args, **kwargs):
         raise AssertionError("answerer should not be called")
@@ -241,6 +250,124 @@ def test_predict_only_process_question_makes_no_paid_calls() -> None:
     assert result["question_id"] == "100K_0_q0_multi_session_reasoning"
     assert "cutoff_results" not in result
     assert result["source_diagnostics"]["cutoffs"]["top_10"]["complete"] is True
+
+
+def test_temporal_terminal_support_admission_moves_duration_support_into_answer_window() -> None:
+    distractors = [
+        {
+            "memory": f"Reading-planning distractor {idx} about winter evenings.",
+            "score": 1.0 - (idx * 0.01),
+            "id": f"d{idx}",
+            "beam_source_key": f"100K_12:d{idx}",
+            "beam_source_turn_id": f"d{idx}",
+            "created_at": "2024-01-01T00:00:00Z",
+        }
+        for idx in range(10)
+    ]
+    terminal_support = {
+        "memory": (
+            'I finished "The Poppy War" trilogy with 1,150 pages in 12 days, '
+            "what's a good next series to read for my winter evenings?"
+        ),
+        "score": 0.1,
+        "id": "terminal",
+        "beam_source_key": "100K_12:154",
+        "beam_source_turn_id": "154",
+        "created_at": "2024-01-20T00:00:00Z",
+    }
+    result = asyncio.run(
+        retrieve_question_candidates(
+            question_data={
+                "question_type": "temporal_reasoning",
+                "question_text": (
+                    "How many days did it take me to finish reading the trilogy "
+                    "after I downloaded it?"
+                ),
+            },
+            qi=18,
+            chat_size="100K",
+            conv_idx=12,
+            user_id="user",
+            mem0=_StaticMem0(distractors + [terminal_support]),
+            cutoffs=[10],
+            top_k=11,
+            expected_sources=[
+                {
+                    "source_key": "100K_12:154",
+                    "source_id": "154",
+                    "snippet": "finished \"the poppy war\" trilogy with 1,150 pages in 12 days",
+                }
+            ],
+        )
+    )
+
+    top10_keys = [
+        item.get("beam_source_key")
+        for item in result["retrieval"]["search_results"][:10]
+    ]
+    assert "100K_12:154" in top10_keys
+    assert result["source_diagnostics"]["source_ranks"][0]["rank"] == 10
+    assert result["retrieval"]["query_debug"]["temporal_terminal_support_admission"] == {
+        "strategy": "temporal_terminal_support_admission_v1",
+        "candidate_pool": "retrieval_candidates",
+        "answer_cutoff": 10,
+        "admitted_retrieval_rank": 11,
+        "admitted_prompt_rank": 10,
+        "admitted_duration_days": "12",
+        "matched_anchor_tokens": ["trilogy"],
+        "admitted_beam_source_key": "100K_12:154",
+        "admitted_beam_source_turn_id": "154",
+        "replaced_retrieval_rank": 10,
+        "replaced_beam_source_key": "100K_12:d9",
+        "replaced_beam_source_turn_id": "d9",
+    }
+
+
+def test_temporal_terminal_support_admission_does_not_fire_for_instruction_question() -> None:
+    results = [
+        {
+            "memory": f"Reading-planning distractor {idx} about winter evenings.",
+            "score": 1.0 - (idx * 0.01),
+            "id": f"d{idx}",
+            "beam_source_key": f"100K_12:d{idx}",
+            "beam_source_turn_id": f"d{idx}",
+            "created_at": "2024-01-01T00:00:00Z",
+        }
+        for idx in range(10)
+    ] + [
+        {
+            "memory": 'I finished "The Poppy War" trilogy in 12 days.',
+            "score": 0.1,
+            "id": "terminal",
+            "beam_source_key": "100K_12:154",
+            "beam_source_turn_id": "154",
+            "created_at": "2024-01-20T00:00:00Z",
+        }
+    ]
+
+    result = asyncio.run(
+        retrieve_question_candidates(
+            question_data={
+                "question_type": "instruction_following",
+                "question_text": "Who should I invite to the book club meeting?",
+            },
+            qi=8,
+            chat_size="100K",
+            conv_idx=12,
+            user_id="user",
+            mem0=_StaticMem0(results),
+            cutoffs=[10],
+            top_k=11,
+            expected_sources=[],
+        )
+    )
+
+    top10_keys = [
+        item.get("beam_source_key")
+        for item in result["retrieval"]["search_results"][:10]
+    ]
+    assert "100K_12:154" not in top10_keys
+    assert "query_debug" not in result["retrieval"]
 
 
 def test_score_question_candidates_uses_stored_retrieval_surface() -> None:
