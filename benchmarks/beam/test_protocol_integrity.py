@@ -3206,6 +3206,68 @@ def test_source_pressure_merge_promotes_late_anchor_source_signal() -> None:
     ]
 
 
+def test_source_pressure_merge_best_primary_once_is_diagnostic_and_gold_free() -> None:
+    candidates = [
+        _source_pressure_candidate(
+            0,
+            "I completed the Project Beacon rollout and it passed on 2024-01-01. [observed: now]",
+            "100K_0:10",
+            0.92,
+        ),
+        _source_pressure_candidate(
+            1,
+            "I failed the Project Beacon rollout check on 2024-01-02. [observed: now]",
+            "100K_0:20",
+            0.91,
+        ),
+        _source_pressure_candidate(
+            2,
+            "I completed an unrelated follow-up on 2024-01-03.",
+            "100K_0:30",
+            0.20,
+        ),
+        _source_pressure_candidate(
+            3,
+            "Project Beacon rollout pass fail evidence with direct Alpha HTTP source detail.",
+            "100K_0:40",
+            0.60,
+        ),
+    ]
+
+    merged = merge_beam_late_source_pressure(
+        candidates,
+        "Did Project Beacon pass or fail with Alpha HTTP evidence?",
+        "contradiction_resolution",
+        [1, 2, 3, 4],
+        answer_window=3,
+        primary_arbitration="best_primary_once",
+    )
+
+    debug = merged["debug"]
+    assert debug["primary_arbitration"] == "best_primary_once"
+    assert debug["decision"] == "source_pressure_merged"
+    assert debug["accepted_swap_details"] == [
+        {
+            "removed_rank": 3,
+            "added_rank": 4,
+            "reason": "anchor_hit_count_improved",
+        }
+    ]
+    assert debug["used_gold"] is False
+
+
+def test_source_pressure_merge_rejects_unknown_primary_arbitration() -> None:
+    with pytest.raises(ValueError, match="unknown source-pressure primary arbitration"):
+        merge_beam_late_source_pressure(
+            [_source_pressure_candidate(0, "generic", "", 0.20)],
+            "generic query",
+            "summarization",
+            [1],
+            answer_window=1,
+            primary_arbitration="gold_oracle",
+        )
+
+
 def test_source_pressure_merge_rejects_late_anchor_without_source_signal() -> None:
     candidates = [
         _source_pressure_candidate(
@@ -5353,6 +5415,39 @@ def test_replay_candidate_surface_reconstructs_pre_pack_order() -> None:
     ]
     assert source_ranks[0]["rank"] == 1
     assert source_ranks[1]["rank"] is None
+
+
+def test_replay_candidate_surface_reconstructs_source_set_assembly_order() -> None:
+    evaluation = {
+        "retrieval": {
+            "search_results": [
+                {"id": "post-first-original-third"},
+                {"id": "post-second-original-first"},
+                {"id": "post-third-original-second"},
+            ],
+            "query_debug": {
+                "source_set_assembly": {
+                    "ordered_original_ranks": [3, 1, 2],
+                }
+            },
+        },
+        "source_diagnostics": {
+            "source_ranks": [
+                {"rank": 1, "identity_rank": 1, "source_key": "100K_0:source"}
+            ],
+        },
+    }
+
+    candidates, source_ranks, replay_surface = replay_candidate_surface(evaluation)
+
+    assert replay_surface == "reconstructed_pre_pack"
+    assert [candidate["id"] for candidate in candidates] == [
+        "post-second-original-first",
+        "post-third-original-second",
+        "post-first-original-third",
+    ]
+    assert source_ranks[0]["rank"] == 3
+    assert source_ranks[0]["identity_rank"] == 3
 
 
 def test_replay_source_context_pack_uses_canonical_rank_for_new_artifacts() -> None:

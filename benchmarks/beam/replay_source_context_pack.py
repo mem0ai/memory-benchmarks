@@ -112,7 +112,12 @@ def replay_candidate_surface(
     retrieval = evaluation.get("retrieval") or {}
     candidates = list(retrieval.get("search_results") or [])
     source_ranks = list((evaluation.get("source_diagnostics") or {}).get("source_ranks") or [])
-    debug = ((retrieval.get("query_debug") or {}).get("source_context_pack") or {})
+    query_debug = retrieval.get("query_debug") or {}
+    debug = (
+        query_debug.get("source_context_pack")
+        or query_debug.get("source_set_assembly")
+        or {}
+    )
     stored_order = list(debug.get("ordered_original_ranks") or [])
     if not candidates or not _is_complete_permutation(stored_order, len(candidates)):
         return candidates, source_ranks, "stored_order"
@@ -147,6 +152,7 @@ def replay_evaluation(
     use_source_set_assembly: bool = False,
     use_source_pressure_merge: bool = True,
     emit_source_pressure_attempt_trace: bool = False,
+    source_pressure_primary_arbitration: str = "first_accepted",
 ) -> dict[str, Any]:
     """Replay context packing for one saved BEAM evaluation."""
     candidates, source_ranks, replay_surface = replay_candidate_surface(evaluation)
@@ -200,6 +206,7 @@ def replay_evaluation(
                 challenger_debug.get("selected_ordered_original_ranks", []),
                 answer_window,
                 emit_attempt_trace=emit_source_pressure_attempt_trace,
+                primary_arbitration=source_pressure_primary_arbitration,
             )
             debug["source_pressure_merge"] = pressure["debug"]
             if pressure["debug"]["decision"] == "source_pressure_merged":
@@ -1753,6 +1760,7 @@ def replay_file(
     use_source_set_assembly: bool = False,
     use_source_pressure_merge: bool = True,
     emit_output_chain_diagnostics: bool = False,
+    source_pressure_primary_arbitration: str = "first_accepted",
 ) -> dict[str, Any]:
     data = json.loads(path.read_text())
     evaluations = data.get("evaluations") or []
@@ -1763,6 +1771,7 @@ def replay_file(
             use_source_set_assembly=use_source_set_assembly,
             use_source_pressure_merge=use_source_pressure_merge,
             emit_source_pressure_attempt_trace=emit_output_chain_diagnostics,
+            source_pressure_primary_arbitration=source_pressure_primary_arbitration,
         )
         for evaluation in evaluations
     ]
@@ -1773,6 +1782,7 @@ def replay_file(
         "answer_window": answer_window,
         "strategy": "source_set_assembly" if use_source_set_assembly else "source_context_pack",
         "source_pressure_merge": bool(use_source_set_assembly and use_source_pressure_merge),
+        "source_pressure_primary_arbitration": source_pressure_primary_arbitration,
         "evaluations": len(replayed),
         "summary": summarize_replay(replayed),
         "fallback_count": sum(
@@ -1847,6 +1857,11 @@ def main() -> None:
     parser.add_argument("--answer-window", default=10, type=int)
     parser.add_argument("--source-set-assembly", action="store_true")
     parser.add_argument("--disable-beam-source-pressure-merge", action="store_true")
+    parser.add_argument(
+        "--source-pressure-primary-arbitration",
+        choices=("first_accepted", "best_primary_once"),
+        default="first_accepted",
+    )
     parser.add_argument("--min-after-hits", default=None, type=int)
     parser.add_argument("--min-after-complete", default=None, type=int)
     parser.add_argument("--no-complete-regression", action="store_true")
@@ -1860,6 +1875,7 @@ def main() -> None:
         use_source_set_assembly=args.source_set_assembly,
         use_source_pressure_merge=not args.disable_beam_source_pressure_merge,
         emit_output_chain_diagnostics=args.emit_output_chain_diagnostics,
+        source_pressure_primary_arbitration=args.source_pressure_primary_arbitration,
     )
     result["acceptance"] = evaluate_replay_acceptance(
         result,

@@ -1567,6 +1567,37 @@ def _source_pressure_followup_rank_value(
     )
 
 
+def _source_pressure_plan_value(
+    metrics: dict[str, Any],
+    swaps: list[dict[str, Any]],
+    candidates: list[dict[str, Any]],
+    coverage_by_index: dict[int, BeamCandidateCoverage],
+) -> tuple[float, ...]:
+    """Rank bounded source-pressure plans without benchmark gold labels."""
+    final_added_rank = int(swaps[-1]["added_rank"]) if swaps else 0
+    final_candidate = (
+        candidates[final_added_rank - 1]
+        if 1 <= final_added_rank <= len(candidates)
+        else {}
+    )
+    final_coverage = coverage_by_index.get(final_added_rank - 1)
+    final_features = _source_pressure_rank_features(final_candidate, final_coverage)
+    reasons = {str(swap.get("reason", "")) for swap in swaps}
+    return (
+        float(metrics.get("source_identity_count", 0.0) or 0.0),
+        float(metrics.get("source_group_count", 0.0) or 0.0),
+        float(metrics.get("covered_required_slots", 0.0) or 0.0),
+        float(metrics.get("required_relation_bundle_count", 0.0) or 0.0),
+        float(metrics.get("anchor_hit_count", 0.0) or 0.0),
+        -float(metrics.get("displaced_high_confidence_count", 0.0) or 0.0),
+        1.0 if "source_marker_loss_identity_replacement" in reasons else 0.0,
+        1.0 if final_features.get("has_source_identity") else 0.0,
+        float(final_features.get("source_like_score", 0.0) or 0.0),
+        float(final_candidate.get("score", 0.0) or 0.0),
+        -float(final_added_rank or 0),
+    )
+
+
 def _source_pressure_attempt_trace_row(
     candidate_rank: int,
     removed_rank: int | None,
@@ -1614,8 +1645,11 @@ def merge_beam_late_source_pressure(
     swap_attempt_limit: int = MAX_SOURCE_PRESSURE_SWAP_ATTEMPTS,
     candidate_attempt_limit: int = MAX_SOURCE_PRESSURE_ATTEMPTS_PER_CANDIDATE,
     emit_attempt_trace: bool = False,
+    primary_arbitration: str = "first_accepted",
 ) -> dict[str, Any]:
     """Apply bounded, slot-preserving late source-pressure swaps."""
+    if primary_arbitration not in {"first_accepted", "best_primary_once"}:
+        raise ValueError(f"unknown source-pressure primary arbitration: {primary_arbitration}")
     selected = [
         rank
         for rank in selected_ordered_original_ranks
@@ -1667,6 +1701,259 @@ def merge_beam_late_source_pressure(
     attempted_swaps = 0
     followup_attempted_swaps = 0
     candidate_attempt_cap = max(0, int(candidate_attempt_limit))
+
+    if primary_arbitration == "best_primary_once":
+        best_plan: dict[str, Any] | None = None
+        for candidate_offset, candidate_rank in enumerate(
+            pressure_candidates[: max(0, swap_attempt_limit)]
+        ):
+            if attempted_swaps >= swap_attempt_limit:
+                if emit_attempt_trace:
+                    attempt_trace.append(
+                        _source_pressure_attempt_trace_row(
+                            candidate_rank,
+                            None,
+                            False,
+                            "swap_attempt_limit_reached",
+                            "candidate_unattempted_due_limit",
+                            current_metrics,
+                            current_metrics,
+                        )
+                    )
+                break
+            replacement_ranks = _beam_replaceable_ranks_by_weakness(
+                candidates,
+                coverage_by_index,
+                selected,
+                answer_window,
+            )
+            candidate_attempts = 0
+            for removed_rank in replacement_ranks:
+                if (
+                    attempted_swaps >= swap_attempt_limit
+                    or candidate_attempts >= candidate_attempt_cap
+                ):
+                    break
+                attempted_swaps += 1
+                candidate_attempts += 1
+                proposed = _beam_replace_rank(selected, removed_rank, candidate_rank)
+                after_metrics = metrics_for(proposed)
+                accepted, reason = _beam_source_pressure_swap_allowed(
+                    current_metrics,
+                    after_metrics,
+                    candidates,
+                    selected,
+                    removed_rank,
+                    candidate_rank,
+                    coverage_by_index,
+                )
+                candidate_index = int(candidate_rank) - 1
+                removed_index = int(removed_rank) - 1
+                candidate_features = _source_pressure_rank_features(
+                    candidates[candidate_index],
+                    coverage_by_index.get(candidate_index),
+                )
+                removed_features = _source_pressure_rank_features(
+                    candidates[removed_index],
+                    coverage_by_index.get(removed_index),
+                )
+                metric_delta = _source_pressure_metric_delta(
+                    current_metrics,
+                    after_metrics,
+                )
+                placeholder_signal = _source_pressure_placeholder_displacement_signal(
+                    candidate_features,
+                    removed_features,
+                    reason,
+                    metric_delta,
+                )
+                if emit_attempt_trace:
+                    attempt_trace.append(
+                        _source_pressure_attempt_trace_row(
+                            candidate_rank,
+                            removed_rank,
+                            accepted,
+                            reason,
+                            "attempted",
+                            current_metrics,
+                            after_metrics,
+                            candidate_features,
+                            removed_features,
+                            placeholder_signal,
+                        )
+                    )
+                if not accepted:
+                    rejected_reasons.append(reason)
+                    continue
+
+                plan_selected = proposed
+                plan_metrics = after_metrics
+                plan_swaps = [
+                    {
+                        "removed_rank": removed_rank,
+                        "added_rank": candidate_rank,
+                        "reason": reason,
+                    }
+                ]
+                if reason == "source_pressure_improved":
+                    best_followup: dict[str, Any] | None = None
+                    followup_candidate_attempts = 0
+                    for followup_rank in pressure_candidates[candidate_offset + 1 :]:
+                        if followup_candidate_attempts >= candidate_attempt_cap:
+                            break
+                        if followup_rank == candidate_rank:
+                            continue
+                        followup_candidate_attempts += 1
+                        followup_attempted_swaps += 1
+                        followup_proposed = _beam_replace_rank(
+                            proposed,
+                            candidate_rank,
+                            followup_rank,
+                        )
+                        followup_metrics = metrics_for(followup_proposed)
+                        followup_accepted, followup_reason = (
+                            _beam_source_pressure_swap_allowed(
+                                after_metrics,
+                                followup_metrics,
+                                candidates,
+                                proposed,
+                                candidate_rank,
+                                followup_rank,
+                                coverage_by_index,
+                            )
+                        )
+                        followup_metric_delta = _source_pressure_metric_delta(
+                            after_metrics,
+                            followup_metrics,
+                        )
+                        followup_candidate_index = int(followup_rank) - 1
+                        followup_removed_index = int(candidate_rank) - 1
+                        followup_candidate_features = _source_pressure_rank_features(
+                            candidates[followup_candidate_index],
+                            coverage_by_index.get(followup_candidate_index),
+                        )
+                        followup_removed_features = _source_pressure_rank_features(
+                            candidates[followup_removed_index],
+                            coverage_by_index.get(followup_removed_index),
+                        )
+                        followup_placeholder_signal = (
+                            _source_pressure_placeholder_displacement_signal(
+                                followup_candidate_features,
+                                followup_removed_features,
+                                followup_reason,
+                                followup_metric_delta,
+                            )
+                        )
+                        if emit_attempt_trace:
+                            attempt_trace.append(
+                                _source_pressure_attempt_trace_row(
+                                    followup_rank,
+                                    candidate_rank,
+                                    followup_accepted,
+                                    followup_reason,
+                                    "followup_attempted",
+                                    after_metrics,
+                                    followup_metrics,
+                                    followup_candidate_features,
+                                    followup_removed_features,
+                                    followup_placeholder_signal,
+                                )
+                            )
+                        if not followup_accepted:
+                            rejected_reasons.append(followup_reason)
+                            continue
+                        if followup_reason != "source_marker_loss_identity_replacement":
+                            continue
+                        followup_value = _source_pressure_followup_rank_value(
+                            candidates[followup_candidate_index],
+                            coverage_by_index.get(followup_candidate_index),
+                            followup_metric_delta,
+                        )
+                        if (
+                            best_followup is None
+                            or followup_value > best_followup["value"]
+                        ):
+                            best_followup = {
+                                "rank": followup_rank,
+                                "reason": followup_reason,
+                                "proposed": followup_proposed,
+                                "metrics": followup_metrics,
+                                "value": followup_value,
+                            }
+                    if best_followup is not None:
+                        plan_selected = best_followup["proposed"]
+                        plan_metrics = best_followup["metrics"]
+                        plan_swaps.append(
+                            {
+                                "removed_rank": candidate_rank,
+                                "added_rank": best_followup["rank"],
+                                "reason": best_followup["reason"],
+                            }
+                        )
+
+                plan_value = _source_pressure_plan_value(
+                    plan_metrics,
+                    plan_swaps,
+                    candidates,
+                    coverage_by_index,
+                )
+                if best_plan is None or plan_value > best_plan["value"]:
+                    best_plan = {
+                        "selected": plan_selected,
+                        "metrics": plan_metrics,
+                        "swaps": plan_swaps,
+                        "value": plan_value,
+                    }
+
+        if best_plan is not None:
+            selected = best_plan["selected"]
+            current_metrics = best_plan["metrics"]
+            accepted_swaps.extend(best_plan["swaps"])
+
+        decision = "source_pressure_merged" if accepted_swaps else (
+            "source_pressure_preserved"
+            if pressure_candidates
+            else "source_pressure_unavailable"
+        )
+        full_order = selected + [
+            rank
+            for rank in selected_ordered_original_ranks
+            if 1 <= int(rank) <= len(candidates) and int(rank) not in set(selected)
+        ]
+        full_order.extend(
+            rank
+            for rank in range(1, len(candidates) + 1)
+            if rank not in set(full_order)
+        )
+        return {
+            "selected_ordered_original_ranks": full_order,
+            "debug": {
+                "enabled": True,
+                "decision": decision,
+                "primary_arbitration": primary_arbitration,
+                "scan_limit": scan_limit,
+                "swap_attempt_limit": swap_attempt_limit,
+                "candidate_attempt_limit": candidate_attempt_cap,
+                "candidate_count": len(pressure_candidates),
+                "attempted_swaps": attempted_swaps,
+                "followup_attempted_swaps": followup_attempted_swaps,
+                "accepted_swaps": len(accepted_swaps),
+                "accepted_swap_details": accepted_swaps,
+                "rejected_reasons": rejected_reasons,
+                "before_metrics": before_metrics,
+                "after_metrics": current_metrics,
+                "selected_ordered_original_ranks": full_order,
+                "used_gold": False,
+                **(
+                    {
+                        "source_pressure_candidate_ranks": pressure_candidates,
+                        "attempt_trace": attempt_trace,
+                    }
+                    if emit_attempt_trace
+                    else {}
+                ),
+            },
+        }
 
     for candidate_offset, candidate_rank in enumerate(
         pressure_candidates[: max(0, swap_attempt_limit)]
@@ -1898,6 +2185,7 @@ def merge_beam_late_source_pressure(
         "debug": {
             "enabled": True,
             "decision": decision,
+            "primary_arbitration": primary_arbitration,
             "scan_limit": scan_limit,
             "swap_attempt_limit": swap_attempt_limit,
             "candidate_attempt_limit": candidate_attempt_cap,
