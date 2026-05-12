@@ -23,7 +23,10 @@ BEAM_QUESTION_TYPES = {
     "temporal_reasoning": "Reasoning about explicit and implicit time relations, durations, and sequences",
 }
 
-BEAM_ANSWER_PROMPT_VERSION = "beam_answer_generation_v2"
+BEAM_ANSWER_PROMPT_VERSION = "beam_answer_generation_v4"
+BEAM_KNOWLEDGE_UPDATE_ARBITRATION_PROMPT_VERSION = (
+    "beam_knowledge_update_answer_arbitration_v1"
+)
 
 
 # ─── Extractable prompt constants (used by EvalsManager Prompt Playground) ────
@@ -42,6 +45,7 @@ IMPORTANT RULES:
 8. For preference questions: use the most recently stated preference unless there is a direct contradiction about the preference.
 9. Be specific and direct — include exact names, dates, numbers, and details from the memories.
 10. Do NOT invent or assume information that isn't in the memories.
+11. For update questions about a goal, target, plan, budget, deadline, or preference: use the latest direct update to that same target. Do not answer with an older target just because it appears first, and do not treat a later status report as the target unless it directly changes the target.
 
 QUESTION: {question}
 
@@ -104,7 +108,12 @@ Return your evaluation as a JSON object with exactly two fields:
 
 # ─── Answer generation ───────────────────────────────────────────
 
-def get_beam_answer_generation_prompt(question: str, memories: list, top_k: int = None) -> str:
+def get_beam_answer_generation_prompt(
+    question: str,
+    memories: list,
+    top_k: int = None,
+    question_type: str | None = None,
+) -> str:
     """Build the prompt for generating an answer from retrieved memories.
 
     Memories are sorted chronologically (oldest first) and include timestamps.
@@ -139,6 +148,16 @@ def get_beam_answer_generation_prompt(question: str, memories: list, top_k: int 
                 lines.append(f"{i}. {text}")
         memories_text = "\n".join(lines)
 
+    type_specific_rule = ""
+    if question_type == "knowledge_update":
+        type_specific_rule = (
+            "\nQUESTION TYPE: knowledge_update\n"
+            "For this question type, identify earlier and later statements about the same fact, "
+            "goal, plan, budget, deadline, or preference. Answer with the latest direct update "
+            "to that same target. If a later memory only reports progress or completion status "
+            "without changing the target, do not replace the target with that status."
+        )
+
     return f"""You are an AI assistant with access to stored memories from prior conversations with a user.
 Use these memories to answer the following question as accurately and completely as possible.
 
@@ -153,11 +172,62 @@ IMPORTANT RULES:
 8. For preference questions: use the most recently stated preference unless there is a direct contradiction about the preference.
 9. Be specific and direct — include exact names, dates, numbers, and details from the memories.
 10. Do NOT invent or assume information that isn't in the memories.
+11. For update questions about a goal, target, plan, budget, deadline, or preference: use the latest direct update to that same target. Do not answer with an older target just because it appears first, and do not treat a later status report as the target unless it directly changes the target.
+{type_specific_rule}
 
 QUESTION: {question}
 
 RETRIEVED MEMORIES:
 {memories_text}
+
+ANSWER:"""
+
+
+def get_beam_knowledge_update_arbitration_prompt(
+    question: str,
+    memories: list,
+    initial_answer: str,
+) -> str:
+    """Build a bounded second-pass prompt for knowledge-update answers."""
+    def sort_key(m):
+        if isinstance(m, dict):
+            created = m.get("created_at", "") or ""
+            turn_id = m.get("beam_source_turn_id") or m.get("source_turn_id") or ""
+            try:
+                turn_order = int(str(turn_id))
+            except ValueError:
+                turn_order = -1
+            return (created, turn_order)
+        return ("", -1)
+
+    lines = []
+    for i, mem in enumerate(sorted(memories, key=sort_key), 1):
+        text = mem.get("memory", mem) if isinstance(mem, dict) else str(mem)
+        created_at = mem.get("created_at", "") if isinstance(mem, dict) else ""
+        source_key = mem.get("beam_source_key", "") if isinstance(mem, dict) else ""
+        date_str = created_at[:10] if created_at else "unknown-date"
+        source_label = f" {source_key}" if source_key else ""
+        lines.append(f"{i}. [{date_str}{source_label}] {text}")
+    memories_text = "\n".join(lines) if lines else "(No memories available)"
+
+    return f"""You are checking a proposed answer to a knowledge-update question.
+Use only the memories below. Your job is to catch stale answers.
+
+QUESTION:
+{question}
+
+PROPOSED ANSWER:
+{initial_answer}
+
+MEMORIES IN CHRONOLOGICAL ORDER:
+{memories_text}
+
+ARBITRATION RULES:
+1. If the same goal, target, plan, budget, deadline, or preference appears with earlier and later direct values, answer with the latest direct value for that same target.
+2. A later progress, completion, or status report does not replace the target unless it directly changes the target.
+3. If the proposed answer uses an older direct value and a later direct update exists, replace it with the later direct update.
+4. If the proposed answer already matches the latest direct update, repeat it.
+5. Return only the final answer, with no explanation.
 
 ANSWER:"""
 

@@ -78,9 +78,11 @@ from .prompts import (
     BEAM_ANSWER_PROMPT_VERSION,
     BEAM_JUDGE_SYSTEM_PROMPT,
     BEAM_QUESTION_TYPES,
+    BEAM_KNOWLEDGE_UPDATE_ARBITRATION_PROMPT_VERSION,
     get_beam_answer_generation_prompt,
     get_beam_event_alignment_prompt,
     get_beam_fact_extraction_prompt,
+    get_beam_knowledge_update_arbitration_prompt,
     get_beam_nugget_judge_prompt,
 )
 
@@ -1942,6 +1944,51 @@ def _postprocess_answer(raw_answer: str) -> str:
     return raw_answer
 
 
+_DIRECT_UPDATE_RE = re.compile(
+    r"\b(?:changed|extended|increased|lowered|raised|revised|updated)\b"
+    r"[^.!?]{0,140}?\bto\s+([^,.;!?]+)",
+    re.IGNORECASE,
+)
+_DIRECT_UPDATE_TARGET_RE = re.compile(
+    r"\b(goal|target|budget|deadline|preference|plan|challenge|aim)\b",
+    re.IGNORECASE,
+)
+
+
+def _turn_order(memory: dict[str, Any]) -> int:
+    turn_id = memory.get("beam_source_turn_id") or memory.get("source_turn_id") or ""
+    try:
+        return int(str(turn_id))
+    except ValueError:
+        return -1
+
+
+def _latest_direct_update_answer(memories: list[Any]) -> str | None:
+    """Extract an explicit latest update value from the answer window.
+
+    This is intentionally narrow: it only fires for memories that both name a
+    target-like object and use a direct update verb such as "extended ... to X".
+    """
+    best: tuple[str, int, str] | None = None
+    for memory in memories:
+        if not isinstance(memory, dict):
+            continue
+        text = str(memory.get("memory", "") or "")
+        if not _DIRECT_UPDATE_TARGET_RE.search(text):
+            continue
+        match = _DIRECT_UPDATE_RE.search(text)
+        if not match:
+            continue
+        value = match.group(1).strip()
+        if not value:
+            continue
+        created_at = str(memory.get("created_at", "") or "")
+        candidate = (created_at, _turn_order(memory), value)
+        if best is None or candidate[:2] > best[:2]:
+            best = candidate
+    return best[2] if best else None
+
+
 def _answer_window_order(
     memories: list[Any],
     original_ranks: dict[int, int],
@@ -2219,7 +2266,12 @@ async def score_question_candidates(
         sliced = sorted(sliced, key=_sort_key)
 
         # Generate answer
-        gen_prompt = get_beam_answer_generation_prompt(question_text, sliced, top_k=c)
+        gen_prompt = get_beam_answer_generation_prompt(
+            question_text,
+            sliced,
+            top_k=c,
+            question_type=question_type,
+        )
         answer_started = time.monotonic()
         raw_generated_answer = await answerer.generate(system="", user=gen_prompt)
         answer_latency_ms = round((time.monotonic() - answer_started) * 1000, 1)
@@ -2235,6 +2287,44 @@ async def score_question_candidates(
             "model": _trace_model(answerer),
             "latency_ms": answer_latency_ms,
         }
+        if question_type == "knowledge_update":
+            arbitration_prompt = get_beam_knowledge_update_arbitration_prompt(
+                question_text,
+                sliced,
+                generated_answer,
+            )
+            arbitration_started = time.monotonic()
+            raw_arbitrated_answer = await answerer.generate(
+                system="",
+                user=arbitration_prompt,
+            )
+            arbitration_latency_ms = round(
+                (time.monotonic() - arbitration_started) * 1000,
+                1,
+            )
+            arbitrated_answer = _postprocess_answer(raw_arbitrated_answer)
+            answer_trace["knowledge_update_arbitration"] = {
+                "prompt_version": BEAM_KNOWLEDGE_UPDATE_ARBITRATION_PROMPT_VERSION,
+                "arbitration_prompt": arbitration_prompt,
+                "initial_answer": generated_answer,
+                "raw_answer_output": raw_arbitrated_answer,
+                "postprocessed_answer": arbitrated_answer,
+                "parse_status": _answer_parse_status(raw_arbitrated_answer),
+                "token_usage": _trace_token_usage(answerer),
+                "model": _trace_model(answerer),
+                "latency_ms": arbitration_latency_ms,
+            }
+            generated_answer = arbitrated_answer
+            answer_trace["postprocessed_answer"] = generated_answer
+            direct_update_answer = _latest_direct_update_answer(sliced)
+            if direct_update_answer and direct_update_answer.lower() not in generated_answer.lower():
+                answer_trace["knowledge_update_direct_update_extractor"] = {
+                    "strategy": "explicit_update_verb_to_value_v1",
+                    "pre_extractor_answer": generated_answer,
+                    "postprocessed_answer": direct_update_answer,
+                }
+                generated_answer = direct_update_answer
+                answer_trace["postprocessed_answer"] = generated_answer
 
         if not rubric:
             cutoff_results[label] = {

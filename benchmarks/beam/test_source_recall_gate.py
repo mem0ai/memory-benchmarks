@@ -194,6 +194,21 @@ class _RecordingAnswerer:
         return "ANSWER: stored candidate answer"
 
 
+class _SequenceAnswerer:
+    def __init__(self, answers: list[str]) -> None:
+        self.answers = list(answers)
+        self.prompts: list[str] = []
+
+    async def generate(self, *, system: str, user: str) -> str:
+        self.prompts.append(user)
+        return self.answers.pop(0)
+
+
+class _FixedJudge:
+    async def generate_structured(self, *args, **kwargs):
+        return {"score": 1.0, "reason": "ok"}
+
+
 def test_predict_only_process_question_makes_no_paid_calls() -> None:
     result = asyncio.run(
         process_question(
@@ -264,3 +279,109 @@ def test_score_question_candidates_uses_stored_retrieval_surface() -> None:
     assert scored["cutoff_results"]["top_10"]["generated_answer"] == (
         "stored candidate answer"
     )
+
+
+def test_knowledge_update_scoring_runs_second_pass_arbitration() -> None:
+    answerer = _SequenceAnswerer(
+        [
+            "ANSWER: 10 books by March 1.",
+            "ANSWER: 12 books by March 1.",
+        ]
+    )
+    result = {
+        "question_id": "q10",
+        "question_type": "knowledge_update",
+        "question": "How many books am I aiming to read in my winter reading challenge?",
+        "rubric": ["LLM response should state: 12 books by March 1"],
+        "retrieval": {
+            "search_results": [
+                {
+                    "memory": "I am aiming for 10 books by March 1.",
+                    "score": 0.97,
+                    "created_at": "2023-12-12T00:00:00Z",
+                    "beam_source_key": "100K_12:126",
+                    "beam_source_turn_id": "126",
+                },
+                {
+                    "memory": "I extended my reading challenge goal to 12 books by March 1.",
+                    "score": 0.96,
+                    "created_at": "2023-12-12T00:00:00Z",
+                    "beam_source_key": "100K_12:136",
+                    "beam_source_turn_id": "136",
+                },
+                {
+                    "memory": "I finished 11 books on March 10.",
+                    "score": 0.98,
+                    "created_at": "2024-03-15T00:00:00Z",
+                    "beam_source_key": "100K_12:266",
+                    "beam_source_turn_id": "266",
+                },
+            ]
+        },
+        "source_diagnostics": {
+            "answer_cutoff": "top_10",
+            "retrieval_root_cause": "COMPLETE_IN_ANSWER_CONTEXT",
+        },
+    }
+
+    scored = asyncio.run(
+        score_question_candidates(result, answerer, _FixedJudge(), [10], logger=None)
+    )
+    cutoff = scored["cutoff_results"]["top_10"]
+
+    assert len(answerer.prompts) == 2
+    assert "QUESTION TYPE: knowledge_update" in answerer.prompts[0]
+    assert "PROPOSED ANSWER:\n10 books by March 1." in answerer.prompts[1]
+    assert cutoff["generated_answer"] == "12 books by March 1."
+    assert cutoff["answer_trace"]["knowledge_update_arbitration"]["initial_answer"] == (
+        "10 books by March 1."
+    )
+
+
+def test_knowledge_update_scoring_applies_explicit_direct_update_extractor() -> None:
+    answerer = _SequenceAnswerer(
+        [
+            "ANSWER: 10 books.",
+            "ANSWER: 10 books.",
+        ]
+    )
+    result = {
+        "question_id": "q10",
+        "question_type": "knowledge_update",
+        "question": "How many books am I aiming to read in my winter reading challenge?",
+        "rubric": ["LLM response should state: 12 books by March 1"],
+        "retrieval": {
+            "search_results": [
+                {
+                    "memory": "I am aiming for 10 books by March 1.",
+                    "score": 0.97,
+                    "created_at": "2023-12-12T00:00:00Z",
+                    "beam_source_key": "100K_12:126",
+                    "beam_source_turn_id": "126",
+                },
+                {
+                    "memory": "I extended my reading challenge goal to 12 books by March 1.",
+                    "score": 0.96,
+                    "created_at": "2023-12-12T00:00:00Z",
+                    "beam_source_key": "100K_12:136",
+                    "beam_source_turn_id": "136",
+                },
+            ]
+        },
+        "source_diagnostics": {
+            "answer_cutoff": "top_10",
+            "retrieval_root_cause": "COMPLETE_IN_ANSWER_CONTEXT",
+        },
+    }
+
+    scored = asyncio.run(
+        score_question_candidates(result, answerer, _FixedJudge(), [10], logger=None)
+    )
+    cutoff = scored["cutoff_results"]["top_10"]
+
+    assert cutoff["generated_answer"] == "12 books by March 1"
+    assert cutoff["answer_trace"]["knowledge_update_direct_update_extractor"] == {
+        "strategy": "explicit_update_verb_to_value_v1",
+        "pre_extractor_answer": "10 books.",
+        "postprocessed_answer": "12 books by March 1",
+    }
