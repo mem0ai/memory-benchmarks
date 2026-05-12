@@ -1522,6 +1522,149 @@ def _source_pressure_rank_features(
     }
 
 
+def _rank_position_map(ordered_ranks: list[int]) -> dict[int, int]:
+    positions: dict[int, int] = {}
+    for position, rank in enumerate(ordered_ranks, start=1):
+        try:
+            rank_int = int(rank)
+        except (TypeError, ValueError):
+            continue
+        positions.setdefault(rank_int, position)
+    return positions
+
+
+def _source_set_support_pack_reason_by_rank(
+    selected_reasons: list[dict[str, Any]],
+) -> dict[int, str]:
+    reason_by_rank: dict[int, str] = {}
+    for reason in selected_reasons:
+        try:
+            rank = int(reason.get("from_rank", 0) or 0)
+        except (TypeError, ValueError):
+            continue
+        if rank > 0:
+            reason_by_rank[rank] = str(reason.get("reason", "") or "")
+    return reason_by_rank
+
+
+def _source_set_support_pack_row(
+    candidate: dict[str, Any],
+    *,
+    rank: int,
+    baseline_position: int | None,
+    compiled_position: int | None,
+    movement_role: str,
+    reason: str,
+    coverage: BeamCandidateCoverage | None,
+) -> dict[str, Any]:
+    features = _source_pressure_rank_features(candidate, coverage)
+    return {
+        **_candidate_trace_identity(candidate),
+        "original_rank": int(rank),
+        "baseline_position": baseline_position,
+        "compiled_position": compiled_position,
+        "movement_role": movement_role,
+        "reason": reason,
+        "source_group": _source_group_key(candidate),
+        "score": round(float(candidate.get("score", 0.0) or 0.0), 6),
+        "features": features,
+    }
+
+
+def build_beam_source_set_support_pack_ledger(
+    candidates: list[dict[str, Any]],
+    baseline_top_ranks: list[int],
+    compiled_top_ranks: list[int],
+    answer_window: int,
+    coverage_by_index: dict[int, BeamCandidateCoverage],
+    selected_reasons: list[dict[str, Any]],
+    category_hints: list[str],
+) -> dict[str, Any]:
+    """Build diagnostic-only movement ledger for BEAM source-set support evidence."""
+    baseline_positions = _rank_position_map(baseline_top_ranks[:answer_window])
+    compiled_positions = _rank_position_map(compiled_top_ranks[:answer_window])
+    reason_by_rank = _source_set_support_pack_reason_by_rank(selected_reasons)
+    baseline_rank_set = set(baseline_positions)
+    compiled_rank_set = set(compiled_positions)
+    preserved_ranks = sorted(baseline_rank_set & compiled_rank_set)
+    added_ranks = sorted(compiled_rank_set - baseline_rank_set)
+    displaced_ranks = sorted(baseline_rank_set - compiled_rank_set)
+
+    rows: list[dict[str, Any]] = []
+    row_order: list[tuple[str, int]] = [
+        *[("control_preserved", rank) for rank in preserved_ranks],
+        *[("target_added", rank) for rank in added_ranks],
+        *[("control_displaced", rank) for rank in displaced_ranks],
+    ]
+    for movement_role, rank in row_order:
+        index = int(rank) - 1
+        if index < 0 or index >= len(candidates):
+            continue
+        rows.append(
+            _source_set_support_pack_row(
+                candidates[index],
+                rank=rank,
+                baseline_position=baseline_positions.get(rank),
+                compiled_position=compiled_positions.get(rank),
+                movement_role=movement_role,
+                reason=reason_by_rank.get(rank, "baseline_source_window")
+                if movement_role != "control_displaced"
+                else "displaced_from_baseline_source_window",
+                coverage=coverage_by_index.get(index),
+            )
+        )
+
+    def identity_count(ranks: set[int]) -> int:
+        return len(
+            {
+                _source_identity_key(candidates[rank - 1])
+                for rank in ranks
+                if 1 <= rank <= len(candidates)
+                and _source_identity_key(candidates[rank - 1])
+            }
+        )
+
+    def source_group_count(ranks: set[int]) -> int:
+        return len(
+            {
+                _source_group_key(candidates[rank - 1])
+                for rank in ranks
+                if 1 <= rank <= len(candidates)
+                and _source_group_key(candidates[rank - 1])
+            }
+        )
+
+    return {
+        "schema_version": 1,
+        "enabled": True,
+        "diagnostic_only": True,
+        "used_gold": False,
+        "answer_window": int(answer_window),
+        "baseline_top_ranks": list(baseline_top_ranks[:answer_window]),
+        "compiled_top_ranks": list(compiled_top_ranks[:answer_window]),
+        "movement_summary": {
+            "preserved_count": len(preserved_ranks),
+            "target_added_count": len(added_ranks),
+            "control_displaced_count": len(displaced_ranks),
+            "preserved_ranks": preserved_ranks,
+            "target_added_ranks": added_ranks,
+            "control_displaced_ranks": displaced_ranks,
+        },
+        "source_identity_summary": {
+            "baseline_count": identity_count(baseline_rank_set),
+            "compiled_count": identity_count(compiled_rank_set),
+            "target_added_count": identity_count(set(added_ranks)),
+            "control_displaced_count": identity_count(set(displaced_ranks)),
+        },
+        "source_group_summary": {
+            "baseline_count": source_group_count(baseline_rank_set),
+            "compiled_count": source_group_count(compiled_rank_set),
+        },
+        "category_hints": list(category_hints),
+        "rows": rows,
+    }
+
+
 def _source_pressure_placeholder_displacement_signal(
     added_features: dict[str, Any],
     removed_features: dict[str, Any],
@@ -3133,6 +3276,20 @@ def assemble_beam_source_set_context(
         category_hints.append("HIGH_WATER_FACTUAL_RECOVERED")
         compiler_debug["category_hints"] = list(dict.fromkeys(category_hints))
         reranked = [candidates[rank - 1] for rank in high_water_ordered_ranks if 1 <= rank <= len(candidates)]
+    coverage_by_index = {
+        coverage.candidate_index: coverage
+        for coverage in candidate_coverage
+        if coverage.candidate_index < len(candidates)
+    }
+    support_pack_ledger = build_beam_source_set_support_pack_ledger(
+        candidates,
+        compiler_debug["baseline_top_ranks"],
+        compiler_debug["compiled_top_ranks"],
+        max(1, min(answer_window, len(candidates))),
+        coverage_by_index,
+        compiler_debug["selected_reasons"],
+        compiler_debug["category_hints"],
+    )
     bundle_counts: dict[str, int] = {}
     for bundle in bundles:
         bundle_counts[bundle.bundle_type] = bundle_counts.get(bundle.bundle_type, 0) + 1
@@ -3190,6 +3347,7 @@ def assemble_beam_source_set_context(
             ),
         },
         "compiler_trace": compiler_debug["compiler_trace"],
+        "source_set_support_pack_ledger": support_pack_ledger,
         "unresolved_slots": compiler_debug["unresolved_slots"],
         "category_hints": compiler_debug["category_hints"],
         "fallback_reason": compiler_debug["fallback_reason"],

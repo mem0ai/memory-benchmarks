@@ -59,6 +59,7 @@ from benchmarks.beam.source_set_assembly import (
     _source_pressure_candidate_value,
     _source_pressure_rank_features,
     assemble_beam_source_set_context,
+    build_beam_source_set_support_pack_ledger,
     build_evidence_slots,
     build_beam_retrieval_plan,
     build_beam_source_set_bundles,
@@ -5198,6 +5199,7 @@ def test_source_pressure_merge_runtime_sources_exclude_gold_fields() -> None:
             inspect.getsource(_beam_source_pressure_swap_allowed),
             inspect.getsource(_source_pressure_guarded_best_decision),
             inspect.getsource(merge_beam_late_source_pressure),
+            inspect.getsource(build_beam_source_set_support_pack_ledger),
             inspect.getsource(PithClient.search),
         ]
     )
@@ -5355,7 +5357,104 @@ def test_source_set_coverage_debug_is_instrumentation_only() -> None:
     assert "coverage_summary" in debug
     assert "compiler_trace" in debug
     assert "category_hints" in debug
+    assert "source_set_support_pack_ledger" in debug
+    assert debug["source_set_support_pack_ledger"]["diagnostic_only"] is True
     assert all("expected_source" not in str(slot) for slot in debug["coverage_plan"]["slots"])
+
+
+def test_source_set_support_pack_ledger_tracks_target_control_movements() -> None:
+    candidates = [
+        {
+            **_candidate(0, ["target_claim"], "2024-01-01T00:00:00+00:00"),
+            "memory": "I completed the Alpha rollout on 2024-01-01.",
+            "beam_source_key": "100K_0:10",
+            "expected_sources": ["oracle"],
+            "rubric": "oracle",
+        },
+        {
+            **_candidate(1, ["counterclaim"], "2024-01-02T00:00:00+00:00"),
+            "memory": "I failed the Alpha rollout check on 2024-01-02.",
+            "beam_source_key": "100K_0:20",
+        },
+        {
+            **_candidate(2, ["resolution_context"], "2024-01-03T00:00:00+00:00"),
+            "memory": "Alpha rollout status evidence from the support trace.",
+            "beam_source_key": "100K_0:30",
+        },
+    ]
+    coverage_by_index = {
+        0: BeamCandidateCoverage(
+            0,
+            ("target_claim",),
+            0.8,
+            {"anchors": ["Alpha"], "source_like_score": 0.7},
+        ),
+        1: BeamCandidateCoverage(
+            1,
+            ("counterclaim",),
+            0.8,
+            {"anchors": ["Alpha"], "source_like_score": 0.7},
+        ),
+        2: BeamCandidateCoverage(
+            2,
+            ("resolution_context",),
+            0.7,
+            {"anchors": ["Alpha"], "source_like_score": 0.6},
+        ),
+    }
+
+    ledger = build_beam_source_set_support_pack_ledger(
+        candidates,
+        baseline_top_ranks=[1, 2],
+        compiled_top_ranks=[2, 3],
+        answer_window=2,
+        coverage_by_index=coverage_by_index,
+        selected_reasons=[{"from_rank": 3, "reason": "support_pack_probe"}],
+        category_hints=["SOURCE_SET_INCOMPLETE"],
+    )
+
+    assert ledger["used_gold"] is False
+    assert ledger["movement_summary"]["target_added_ranks"] == [3]
+    assert ledger["movement_summary"]["control_displaced_ranks"] == [1]
+    assert {row["movement_role"] for row in ledger["rows"]} == {
+        "control_preserved",
+        "target_added",
+        "control_displaced",
+    }
+    assert ledger["source_identity_summary"]["baseline_count"] == 2
+    assert ledger["source_identity_summary"]["compiled_count"] == 2
+    serialized = json.dumps(ledger)
+    for forbidden in ["expected_sources", "rubric", "oracle", "memory"]:
+        assert forbidden not in serialized
+
+
+def test_source_set_support_pack_ledger_is_diagnostic_only() -> None:
+    candidates = [
+        {
+            **_candidate(0, ["target_claim"], "2024-01-01T00:00:00+00:00"),
+            "memory": "I completed the Alpha rollout on 2024-01-01.",
+            "beam_source_key": "100K_0:10",
+        },
+        {
+            **_candidate(1, ["status_contrast"], "2024-01-03T00:00:00+00:00"),
+            "memory": "I failed the Alpha rollout verification on 2024-01-03.",
+            "beam_source_key": "100K_0:20",
+        },
+    ]
+
+    reranked, debug = assemble_beam_source_set_context(
+        candidates,
+        "What happened with the Alpha rollout?",
+        "contradiction_resolution",
+        answer_window=2,
+        return_limit=2,
+    )
+
+    assert [candidate["id"] for candidate in reranked] == [candidate["id"] for candidate in candidates]
+    ledger = debug["source_set_support_pack_ledger"]
+    assert ledger["compiled_top_ranks"] == debug["compiled_top_ranks"]
+    assert ledger["baseline_top_ranks"] == debug["baseline_top_ranks"]
+    assert ledger["rows"]
 
 
 def test_source_set_assembly_marks_no_bundle_fallback() -> None:
