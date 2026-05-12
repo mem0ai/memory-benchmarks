@@ -10,6 +10,7 @@ import sys
 import pytest
 
 from benchmarks.beam import replay_source_context_pack as replay_pack_module
+from benchmarks.beam import candidate_pool_stability as candidate_pool_stability_module
 from benchmarks.beam import source_pressure_feature_discovery as feature_discovery_module
 from benchmarks.beam import source_set_assembly as source_set_module
 from benchmarks.beam.run import (
@@ -194,6 +195,110 @@ def test_feature_discovery_summary_accepts_universal_separator() -> None:
 
     assert summary["features_that_separate_all_losses"] == ["anchor_count"]
     assert summary["verdict"] == "candidate_feature_found"
+
+
+def test_candidate_pool_stability_classifies_fresh_already_covered_saved_gain() -> None:
+    saved_row = {
+        "delta_hit_vs_guard": 1,
+        "guarded": {"source_hits": 0},
+        "late": {"source_hits": 1},
+        "best_only_stats": {"expected_count": 1},
+    }
+    fresh_row = {
+        "delta_hits": 0,
+        "guard_hits": 1,
+        "rescue_switched": True,
+    }
+
+    classification = candidate_pool_stability_module.classify_stability(
+        saved_row,
+        fresh_row,
+        [{"state": "present_in_answer_window", "original_rank": 3}],
+    )
+
+    assert classification == "fresh_baseline_already_covered_saved_gain"
+
+
+def test_candidate_pool_stability_classifies_missing_fresh_expected_source() -> None:
+    saved_row = {
+        "delta_hit_vs_guard": 1,
+        "guarded": {"source_hits": 1},
+        "late": {"source_hits": 2},
+        "best_only_stats": {"expected_count": 1},
+    }
+    fresh_row = {
+        "delta_hits": 0,
+        "guard_hits": 1,
+        "rescue_switched": False,
+    }
+
+    classification = candidate_pool_stability_module.classify_stability(
+        saved_row,
+        fresh_row,
+        [{"state": "absent_from_retrieval", "original_rank": None}],
+    )
+
+    assert classification == "fresh_expected_source_absent_or_unavailable"
+
+
+def test_candidate_pool_stability_report_summarizes_saved_win_shift() -> None:
+    saved_review = {
+        "summary": {"hit_win_rows": ["q1"]},
+        "rows": [
+            {
+                "question_id": "q1",
+                "question_type": "event_ordering",
+                "delta_hit_vs_guard": 1,
+                "guarded": {"source_hits": 0},
+                "late": {"source_hits": 1},
+                "best_only_stats": {"expected_count": 1},
+                "late_rank_rescue": {"eligible_ranks": [30]},
+            }
+        ],
+    }
+    fresh_comparison = {
+        "hit_wins": [],
+        "rows": [
+            {
+                "question_id": "q1",
+                "question_type": "event_ordering",
+                "delta_hits": 0,
+                "guard_hits": 1,
+                "late_hits": 1,
+                "rescue_switched": False,
+            }
+        ],
+    }
+    fresh_candidates = {
+        "evaluations": [
+            {
+                "question_id": "q1",
+                "source_diagnostics": {
+                    "source_ranks": [
+                        {
+                            "source_key": "100K_0:1",
+                            "source_id": "1",
+                            "state": "present_in_answer_window",
+                            "rank": 1,
+                            "in_answer_cutoff": True,
+                        }
+                    ]
+                },
+                "retrieval": {"search_results": [{"beam_source_key": "100K_0:1"}]},
+            }
+        ]
+    }
+
+    report = candidate_pool_stability_module.build_report(
+        saved_review,
+        fresh_comparison,
+        fresh_candidates,
+    )
+
+    assert report["saved_hit_win_stability_counts"] == {
+        "fresh_baseline_already_covered_saved_gain": 1
+    }
+    assert report["verdict"] == "saved_wins_stable_or_already_covered"
 
 
 def _selector_guard_dataset() -> dict:
