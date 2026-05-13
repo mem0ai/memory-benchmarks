@@ -12,6 +12,10 @@ import json
 from pathlib import Path
 from typing import Any
 
+from benchmarks.beam.prompts import (
+    BEAM_ANSWER_PROMPT_VERSION,
+    get_beam_answer_generation_prompt,
+)
 from benchmarks.common.pith_client import PithClient
 from benchmarks.beam.source_set_assembly import (
     assemble_beam_source_set_context,
@@ -202,14 +206,96 @@ def _same_pool_displacement_role(
     return "unknown_candidate"
 
 
+def _candidate_for_original_rank(
+    candidates: list[dict[str, Any]],
+    original_rank: int,
+) -> dict[str, Any]:
+    if 1 <= int(original_rank) <= len(candidates):
+        return candidates[int(original_rank) - 1]
+    return {}
+
+
+def _candidate_window_for_ranks(
+    candidates: list[dict[str, Any]],
+    ordered_ranks: list[int],
+    answer_window: int,
+) -> list[dict[str, Any]]:
+    window: list[dict[str, Any]] = []
+    for rank in ordered_ranks[:answer_window]:
+        candidate = _candidate_for_original_rank(candidates, int(rank))
+        if candidate:
+            window.append(candidate)
+    return window
+
+
+def _same_pool_answer_window_order(
+    candidates: list[dict[str, Any]],
+    ordered_ranks: list[int],
+    answer_window: int,
+) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    for context_slot, rank in enumerate(ordered_ranks[:answer_window], start=1):
+        candidate = _candidate_for_original_rank(candidates, int(rank))
+        if not candidate:
+            continue
+        row = _candidate_identity_payload(candidate, int(rank))
+        row["context_slot"] = context_slot
+        row["created_at"] = str(candidate.get("created_at", "") or "")
+        rows.append(row)
+    return rows
+
+
+def _build_same_pool_answer_context_replay(
+    *,
+    evaluation: dict[str, Any],
+    candidates: list[dict[str, Any]],
+    ordered_ranks: list[int],
+    answer_window: int,
+    variant_id: str,
+) -> dict[str, Any]:
+    question = str(evaluation.get("question", "") or "")
+    question_type = str(evaluation.get("question_type", "") or "unknown")
+    window_candidates = _candidate_window_for_ranks(
+        candidates,
+        ordered_ranks,
+        answer_window,
+    )
+    return {
+        "variant_id": variant_id,
+        "diagnostic_only": True,
+        "publishability": "diagnostic_only_not_publishable",
+        "causal_status": "answer_context_prompt_ready_not_executed",
+        "answer_prompt_version": BEAM_ANSWER_PROMPT_VERSION,
+        "question_id": evaluation.get("question_id"),
+        "question_type": question_type,
+        "question": question,
+        "rubric_count": len(evaluation.get("rubric") or []),
+        "answer_window_order": _same_pool_answer_window_order(
+            candidates,
+            ordered_ranks,
+            answer_window,
+        ),
+        "answer_prompt": get_beam_answer_generation_prompt(
+            question,
+            window_candidates,
+            top_k=answer_window,
+            question_type=question_type,
+        ),
+        "answerer_executed": False,
+        "judge_executed": False,
+    }
+
+
 def _build_same_pool_variants_for_source(
     *,
+    evaluation: dict[str, Any],
     candidates: list[dict[str, Any]],
     source_ranks: list[dict[str, Any]],
     current_ordered_ranks: list[int],
     answer_window: int,
     target_source: dict[str, Any],
     expected_source_keys: set[str],
+    emit_answer_contexts: bool = False,
 ) -> list[dict[str, Any]]:
     target_rank = _optional_int(target_source.get("rank"))
     if target_rank is None or target_rank <= answer_window:
@@ -227,11 +313,7 @@ def _build_same_pool_variants_for_source(
     for removed_rank in current_top:
         if int(removed_rank) == int(target_rank):
             continue
-        displaced_candidate = (
-            candidates[int(removed_rank) - 1]
-            if 1 <= int(removed_rank) <= len(candidates)
-            else {}
-        )
+        displaced_candidate = _candidate_for_original_rank(candidates, int(removed_rank))
         displaced_key = _candidate_source_key(displaced_candidate)
         proposed = _replace_rank_once(current_ordered_ranks, int(removed_rank), int(target_rank))
         proposed_metrics = evaluate_saved_rank_labels(source_ranks, proposed, answer_window)
@@ -248,27 +330,33 @@ def _build_same_pool_variants_for_source(
             verdict = "source_hit_gain_but_expected_displacement"
         else:
             verdict = "no_source_hit_gain"
-        variants.append(
-            {
-                "variant_id": (
-                    f"restore_{target_source.get('source_key')}_replace_rank_{removed_rank}"
-                ),
-                "target_source": _same_pool_source_record(target_source),
-                "inserted_rank": int(target_rank),
-                "removed_rank": int(removed_rank),
-                "displaced_candidate": _candidate_identity_payload(
-                    displaced_candidate,
-                    int(removed_rank),
-                ),
-                "displacement_role": displacement_role,
-                "source_hit_delta": delta_hits,
-                "current": current_metrics,
-                "variant": proposed_metrics,
-                "ordered_original_ranks_top10": proposed[:answer_window],
-                "verdict": verdict,
-                "diagnostic_only": True,
-            }
-        )
+        variant_id = f"restore_{target_source.get('source_key')}_replace_rank_{removed_rank}"
+        variant = {
+            "variant_id": variant_id,
+            "target_source": _same_pool_source_record(target_source),
+            "inserted_rank": int(target_rank),
+            "removed_rank": int(removed_rank),
+            "displaced_candidate": _candidate_identity_payload(
+                displaced_candidate,
+                int(removed_rank),
+            ),
+            "displacement_role": displacement_role,
+            "source_hit_delta": delta_hits,
+            "current": current_metrics,
+            "variant": proposed_metrics,
+            "ordered_original_ranks_top10": proposed[:answer_window],
+            "verdict": verdict,
+            "diagnostic_only": True,
+        }
+        if emit_answer_contexts:
+            variant["answer_context_replay"] = _build_same_pool_answer_context_replay(
+                evaluation=evaluation,
+                candidates=candidates,
+                ordered_ranks=proposed,
+                answer_window=answer_window,
+                variant_id=variant_id,
+            )
+        variants.append(variant)
     variants.sort(
         key=lambda row: (
             row["verdict"] != "source_hit_gain_without_expected_displacement",
@@ -283,6 +371,7 @@ def _build_same_pool_target_row(
     evaluation: dict[str, Any],
     prior_evaluation: dict[str, Any] | None,
     answer_window: int,
+    emit_answer_contexts: bool = False,
 ) -> dict[str, Any]:
     candidates, source_ranks, replay_surface = replay_candidate_surface(evaluation)
     expected_source_keys = {
@@ -310,12 +399,14 @@ def _build_same_pool_target_row(
     for source in target_sources:
         variants.extend(
             _build_same_pool_variants_for_source(
+                evaluation=evaluation,
                 candidates=candidates,
                 source_ranks=source_ranks,
                 current_ordered_ranks=current_ordered_ranks,
                 answer_window=answer_window,
                 target_source=source,
                 expected_source_keys=expected_source_keys,
+                emit_answer_contexts=emit_answer_contexts,
             )
         )
     gain_variants = [
@@ -328,7 +419,7 @@ def _build_same_pool_target_row(
         for variant in gain_variants
         if variant.get("displacement_role") != "target_expected_source"
     ]
-    return {
+    row = {
         "question_id": evaluation.get("question_id"),
         "question_type": evaluation.get("question_type"),
         "score": ((evaluation.get("cutoff_results") or {}).get("top_10") or {}).get("score"),
@@ -346,21 +437,36 @@ def _build_same_pool_target_row(
             if 1 <= int(rank) <= len(candidates)
         ],
         "target_sources": [_same_pool_source_record(source) for source in target_sources],
+        "variant_ledger_complete": True,
         "variant_count": len(variants),
         "source_hit_gain_variant_count": len(gain_variants),
         "clean_source_hit_gain_variant_count": len(clean_gain_variants),
+        "variants": variants,
         "best_variants": variants[: min(10, len(variants))],
         "diagnostic_only": True,
     }
+    if emit_answer_contexts:
+        row["current_answer_context_replay"] = _build_same_pool_answer_context_replay(
+            evaluation=evaluation,
+            candidates=candidates,
+            ordered_ranks=current_ordered_ranks,
+            answer_window=answer_window,
+            variant_id="current_target",
+        )
+    return row
 
 
-def _build_same_pool_control_row(evaluation: dict[str, Any], answer_window: int) -> dict[str, Any]:
+def _build_same_pool_control_row(
+    evaluation: dict[str, Any],
+    answer_window: int,
+    emit_answer_contexts: bool = False,
+) -> dict[str, Any]:
     candidates, source_ranks, replay_surface = replay_candidate_surface(evaluation)
     current_ordered_ranks = _ordered_original_ranks_from_evaluation(
         evaluation,
         answer_window,
     )
-    return {
+    row = {
         "question_id": evaluation.get("question_id"),
         "question_type": evaluation.get("question_type"),
         "score": ((evaluation.get("cutoff_results") or {}).get("top_10") or {}).get("score"),
@@ -378,6 +484,15 @@ def _build_same_pool_control_row(evaluation: dict[str, Any], answer_window: int)
         "current_ordered_original_ranks_top10": current_ordered_ranks[:answer_window],
         "diagnostic_only": True,
     }
+    if emit_answer_contexts:
+        row["current_answer_context_replay"] = _build_same_pool_answer_context_replay(
+            evaluation=evaluation,
+            candidates=candidates,
+            ordered_ranks=current_ordered_ranks,
+            answer_window=answer_window,
+            variant_id="current_control",
+        )
+    return row
 
 
 def build_same_pool_artifact_replay_diagnostics(
@@ -387,6 +502,7 @@ def build_same_pool_artifact_replay_diagnostics(
     answer_window: int = 10,
     target_question_ids: list[str] | None = None,
     control_question_ids: list[str] | None = None,
+    emit_answer_contexts: bool = False,
 ) -> dict[str, Any]:
     """Build frozen-pool source-window variants from saved BEAM result artifacts."""
     current_by_id = _result_evaluations_by_id(current_data)
@@ -398,12 +514,17 @@ def build_same_pool_artifact_replay_diagnostics(
             current_by_id[question_id],
             prior_by_id.get(question_id),
             answer_window,
+            emit_answer_contexts=emit_answer_contexts,
         )
         for question_id in targets
         if question_id in current_by_id
     ]
     control_rows = [
-        _build_same_pool_control_row(current_by_id[question_id], answer_window)
+        _build_same_pool_control_row(
+            current_by_id[question_id],
+            answer_window,
+            emit_answer_contexts=emit_answer_contexts,
+        )
         for question_id in controls
         if question_id in current_by_id
     ]
@@ -419,6 +540,15 @@ def build_same_pool_artifact_replay_diagnostics(
         "diagnostic_only": True,
         "publishability": "diagnostic_only_not_publishable",
         "causal_status": "frozen_pool_source_window_variant_not_answerer_counterfactual",
+        "answer_context_replay": {
+            "enabled": emit_answer_contexts,
+            "diagnostic_only": True,
+            "publishability": "diagnostic_only_not_publishable",
+            "causal_status": "answer_context_prompt_ready_not_executed",
+            "answer_prompt_version": BEAM_ANSWER_PROMPT_VERSION,
+            "answerer_executed": False,
+            "judge_executed": False,
+        },
         "answer_window": answer_window,
         "target_question_ids": targets,
         "control_question_ids": controls,
@@ -2150,6 +2280,7 @@ def replay_file(
     use_source_pressure_merge: bool = True,
     emit_output_chain_diagnostics: bool = False,
     emit_same_pool_diagnostics: bool = False,
+    emit_same_pool_answer_contexts: bool = False,
     same_pool_prior_input: Path | None = None,
     same_pool_target_ids: list[str] | None = None,
     same_pool_control_ids: list[str] | None = None,
@@ -2209,6 +2340,7 @@ def replay_file(
                 answer_window=answer_window,
                 target_question_ids=same_pool_target_ids,
                 control_question_ids=same_pool_control_ids,
+                emit_answer_contexts=emit_same_pool_answer_contexts,
             )
         )
     return result
@@ -2282,6 +2414,7 @@ def main() -> None:
     parser.add_argument("--fail-on-fallback", action="store_true")
     parser.add_argument("--emit-output-chain-diagnostics", action="store_true")
     parser.add_argument("--emit-same-pool-diagnostics", action="store_true")
+    parser.add_argument("--emit-same-pool-answer-contexts", action="store_true")
     parser.add_argument("--same-pool-prior-input", default=None, type=Path)
     parser.add_argument(
         "--same-pool-target-id",
@@ -2303,6 +2436,7 @@ def main() -> None:
         use_source_pressure_merge=not args.disable_beam_source_pressure_merge,
         emit_output_chain_diagnostics=args.emit_output_chain_diagnostics,
         emit_same_pool_diagnostics=args.emit_same_pool_diagnostics,
+        emit_same_pool_answer_contexts=args.emit_same_pool_answer_contexts,
         same_pool_prior_input=args.same_pool_prior_input,
         same_pool_target_ids=args.same_pool_target_id,
         same_pool_control_ids=args.same_pool_control_id,

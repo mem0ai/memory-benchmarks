@@ -5638,12 +5638,89 @@ def test_same_pool_artifact_replay_reports_clean_expected_source_restoration() -
     assert diagnostics["publishability"] == "diagnostic_only_not_publishable"
     assert target["pool_overlap"]["jaccard"] == 0.5
     assert target["target_sources"][0]["source_key"] == "100K_0:4"
+    assert target["variant_ledger_complete"] is True
+    assert target["variant_count"] == 3
+    assert len(target["variants"]) == target["variant_count"]
     assert target["clean_source_hit_gain_variant_count"] == 2
     assert target["best_variants"][0]["verdict"] == (
         "source_hit_gain_without_expected_displacement"
     )
     assert target["best_variants"][0]["displacement_role"] == "non_required_candidate"
     assert diagnostics["controls"][0]["question_id"] == "control"
+
+
+def test_same_pool_artifact_replay_emits_diagnostic_answer_contexts() -> None:
+    current = {
+        "evaluations": [
+            {
+                "question_id": "target",
+                "question_type": "summarization",
+                "question": "Summarize the Alpha budget choices.",
+                "retrieval": {
+                    "search_results": [
+                        {**_candidate(0, ["raw"]), "beam_source_key": "100K_0:1"},
+                        {**_candidate(1, ["raw"]), "beam_source_key": "100K_0:2"},
+                        {**_candidate(2, ["raw"]), "beam_source_key": "100K_0:3"},
+                        {**_candidate(3, ["raw"]), "beam_source_key": "100K_0:4"},
+                    ],
+                    "query_debug": {
+                        "source_set_assembly": {"ordered_original_ranks": [1, 2, 3, 4]}
+                    },
+                },
+                "source_diagnostics": {
+                    "source_ranks": [
+                        {"source_key": "100K_0:1", "state": "present_in_answer_window", "rank": 1},
+                        {"source_key": "100K_0:4", "state": "ranked_below_answer_cutoff", "rank": 4},
+                    ]
+                },
+                "cutoff_results": {"top_10": {"score": 0.3, "judgment": "FAIL"}},
+            },
+            {
+                "question_id": "control",
+                "question_type": "knowledge_update",
+                "question": "What is the latest Alpha budget?",
+                "retrieval": {
+                    "search_results": [
+                        {**_candidate(0, ["raw"]), "beam_source_key": "100K_0:1"},
+                        {**_candidate(1, ["raw"]), "beam_source_key": "100K_0:2"},
+                    ],
+                    "query_debug": {
+                        "source_set_assembly": {"ordered_original_ranks": [1, 2]}
+                    },
+                },
+                "source_diagnostics": {"source_ranks": [], "cutoffs": {}},
+                "cutoff_results": {"top_10": {"score": 1.0, "judgment": "PASS"}},
+            },
+        ]
+    }
+
+    diagnostics = build_same_pool_artifact_replay_diagnostics(
+        current,
+        answer_window=3,
+        target_question_ids=["target"],
+        control_question_ids=["control"],
+        emit_answer_contexts=True,
+    )
+
+    target = diagnostics["targets"][0]
+    clean_variant = [
+        variant
+        for variant in target["variants"]
+        if variant["removed_rank"] == 2
+    ][0]
+    replay = clean_variant["answer_context_replay"]
+    assert diagnostics["answer_context_replay"]["enabled"] is True
+    assert replay["answer_prompt_version"] == "beam_answer_generation_v4"
+    assert replay["causal_status"] == "answer_context_prompt_ready_not_executed"
+    assert replay["answerer_executed"] is False
+    assert replay["judge_executed"] is False
+    assert [row["original_rank"] for row in replay["answer_window_order"]] == [1, 4, 3]
+    assert "candidate 3" in replay["answer_prompt"]
+    assert "candidate 1" not in replay["answer_prompt"]
+    assert target["current_answer_context_replay"]["variant_id"] == "current_target"
+    assert diagnostics["controls"][0]["current_answer_context_replay"]["variant_id"] == (
+        "current_control"
+    )
 
 
 def test_same_pool_artifact_replay_marks_expected_displacement() -> None:
