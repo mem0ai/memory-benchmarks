@@ -35,6 +35,7 @@ from benchmarks.beam.run import (
 from benchmarks.beam.replay_source_context_pack import (
     _source_contract_diagnostics,
     _source_identity_match_kind,
+    build_same_pool_artifact_replay_diagnostics,
     classify_source_set_replay_category,
     evaluate_replay_acceptance,
     evaluate_saved_rank_labels,
@@ -5558,6 +5559,144 @@ def test_source_set_assembly_preserves_saved_regression_artifact_top10() -> None
         assert replayed["before"]["complete"] is True
         assert replayed["after"]["complete"] is True
         assert replayed["debug"]["non_regression_guard_triggered"] is True
+
+
+def test_same_pool_artifact_replay_reports_clean_expected_source_restoration() -> None:
+    current = {
+        "evaluations": [
+            {
+                "question_id": "target",
+                "question_type": "summarization",
+                "question": "Summarize the Alpha budget choices.",
+                "retrieval": {
+                    "search_results": [
+                        {**_candidate(0, ["raw"]), "beam_source_key": "100K_0:1"},
+                        {**_candidate(1, ["raw"]), "beam_source_key": "100K_0:2"},
+                        {**_candidate(2, ["raw"]), "beam_source_key": "100K_0:3"},
+                        {**_candidate(3, ["raw"]), "beam_source_key": "100K_0:4"},
+                    ],
+                    "query_debug": {
+                        "source_set_assembly": {"ordered_original_ranks": [1, 2, 3, 4]}
+                    },
+                },
+                "source_diagnostics": {
+                    "source_ranks": [
+                        {
+                            "source_key": "100K_0:1",
+                            "source_id": "1",
+                            "state": "present_in_answer_window",
+                            "rank": 1,
+                            "in_answer_cutoff": True,
+                            "source_hit_mode": "identity",
+                        },
+                        {
+                            "source_key": "100K_0:4",
+                            "source_id": "4",
+                            "state": "ranked_below_answer_cutoff",
+                            "rank": 4,
+                            "in_answer_cutoff": False,
+                            "source_hit_mode": "identity_below_cutoff",
+                        },
+                    ]
+                },
+                "cutoff_results": {"top_10": {"score": 0.3, "judgment": "FAIL"}},
+            },
+            {
+                "question_id": "control",
+                "question_type": "knowledge_update",
+                "retrieval": {"search_results": [], "query_debug": {}},
+                "source_diagnostics": {"source_ranks": [], "cutoffs": {}},
+                "cutoff_results": {"top_10": {"score": 1.0, "judgment": "PASS"}},
+            },
+        ]
+    }
+    prior = {
+        "evaluations": [
+            {
+                **current["evaluations"][0],
+                "retrieval": {
+                    "search_results": [
+                        {**_candidate(0, ["raw"]), "beam_source_key": "100K_0:1"},
+                        {**_candidate(1, ["raw"]), "beam_source_key": "100K_0:4"},
+                    ],
+                    "query_debug": {},
+                },
+            }
+        ]
+    }
+
+    diagnostics = build_same_pool_artifact_replay_diagnostics(
+        current,
+        prior_data=prior,
+        answer_window=3,
+        target_question_ids=["target"],
+        control_question_ids=["control"],
+    )
+
+    target = diagnostics["targets"][0]
+    assert diagnostics["diagnostic_only"] is True
+    assert diagnostics["publishability"] == "diagnostic_only_not_publishable"
+    assert target["pool_overlap"]["jaccard"] == 0.5
+    assert target["target_sources"][0]["source_key"] == "100K_0:4"
+    assert target["clean_source_hit_gain_variant_count"] == 2
+    assert target["best_variants"][0]["verdict"] == (
+        "source_hit_gain_without_expected_displacement"
+    )
+    assert target["best_variants"][0]["displacement_role"] == "non_required_candidate"
+    assert diagnostics["controls"][0]["question_id"] == "control"
+
+
+def test_same_pool_artifact_replay_marks_expected_displacement() -> None:
+    current = {
+        "evaluations": [
+            {
+                "question_id": "target",
+                "question_type": "event_ordering",
+                "question": "Order the Alpha milestones.",
+                "retrieval": {
+                    "search_results": [
+                        {**_candidate(0, ["raw"]), "beam_source_key": "100K_0:1"},
+                        {**_candidate(1, ["raw"]), "beam_source_key": "100K_0:2"},
+                        {**_candidate(2, ["raw"]), "beam_source_key": "100K_0:3"},
+                    ],
+                    "query_debug": {
+                        "source_set_assembly": {"ordered_original_ranks": [1, 2, 3]}
+                    },
+                },
+                "source_diagnostics": {
+                    "source_ranks": [
+                        {
+                            "source_key": "100K_0:1",
+                            "state": "present_in_answer_window",
+                            "rank": 1,
+                            "in_answer_cutoff": True,
+                        },
+                        {
+                            "source_key": "100K_0:3",
+                            "state": "ranked_below_answer_cutoff",
+                            "rank": 3,
+                            "in_answer_cutoff": False,
+                        },
+                    ]
+                },
+                "cutoff_results": {"top_10": {"score": 0.5, "judgment": "PASS"}},
+            }
+        ]
+    }
+
+    diagnostics = build_same_pool_artifact_replay_diagnostics(
+        current,
+        answer_window=2,
+        target_question_ids=["target"],
+        control_question_ids=[],
+    )
+
+    variants = diagnostics["targets"][0]["best_variants"]
+    expected_displacement = [
+        variant for variant in variants if variant["removed_rank"] == 1
+    ][0]
+    assert expected_displacement["displacement_role"] == "target_expected_source"
+    assert expected_displacement["verdict"] == "no_source_hit_gain"
 
 
 def test_beam_context_candidate_features_reject_cross_topic_common_words() -> None:

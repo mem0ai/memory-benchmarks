@@ -41,6 +41,18 @@ OUTPUT_CHAIN_TARGET_CATEGORIES = {
     "ASSEMBLER_DROPPED_ALL_AVAILABLE_SOURCES",
     "ASSEMBLER_SELECTED_PARTIAL_SOURCE_SET",
 }
+DEFAULT_SAME_POOL_TARGET_IDS = (
+    "100K_12_q5_event_ordering",
+    "100K_12_q17_summarization",
+)
+DEFAULT_SAME_POOL_CONTROL_IDS = (
+    "100K_12_q18_temporal_reasoning",
+    "100K_12_q10_knowledge_update",
+    "100K_12_q11_knowledge_update",
+    "100K_12_q16_summarization",
+    "100K_12_q8_instruction_following",
+    "100K_12_q9_instruction_following",
+)
 
 
 def _empty_cutoff(total: int) -> dict[str, Any]:
@@ -49,6 +61,383 @@ def _empty_cutoff(total: int) -> dict[str, Any]:
         "source_total": total,
         "complete": total > 0 and False,
         "partial": False,
+    }
+
+
+def _result_evaluations_by_id(data: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    return {
+        str(evaluation.get("question_id")): evaluation
+        for evaluation in data.get("evaluations") or []
+        if evaluation.get("question_id") is not None
+    }
+
+
+def _candidate_source_key(candidate: dict[str, Any]) -> str:
+    value = (
+        candidate.get("beam_source_key")
+        or candidate.get("source_key")
+        or candidate.get("beam_source_turn_id")
+        or candidate.get("id")
+        or ""
+    )
+    return str(value)
+
+
+def _candidate_identity_payload(
+    candidate: dict[str, Any],
+    original_rank: int,
+) -> dict[str, Any]:
+    return {
+        "original_rank": int(original_rank),
+        "source_key": _candidate_source_key(candidate),
+        "id": str(candidate.get("id", "") or ""),
+        "beam_source_turn_id": str(candidate.get("beam_source_turn_id", "") or ""),
+        "beam_source_role": str(candidate.get("beam_source_role", "") or ""),
+    }
+
+
+def _ordered_original_ranks_from_evaluation(
+    evaluation: dict[str, Any],
+    answer_window: int,
+) -> list[int]:
+    retrieval = evaluation.get("retrieval") or {}
+    query_debug = retrieval.get("query_debug") or {}
+    assembly = query_debug.get("source_set_assembly") or {}
+    source_pressure = assembly.get("source_pressure_merge") or {}
+    candidate_sources: list[Any] = (
+        source_pressure.get("selected_ordered_original_ranks")
+        or assembly.get("ordered_original_ranks")
+        or query_debug.get("source_context_pack", {}).get("ordered_original_ranks")
+        or []
+    )
+    ordered: list[int] = []
+    for rank in candidate_sources:
+        rank_int = _optional_int(rank)
+        if rank_int is not None and rank_int > 0 and rank_int not in ordered:
+            ordered.append(rank_int)
+    if ordered:
+        return ordered
+    candidate_count = len(retrieval.get("search_results") or [])
+    return list(range(1, candidate_count + 1))[:answer_window]
+
+
+def _same_pool_source_record(source: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "source_key": str(source.get("source_key", "") or ""),
+        "source_id": str(source.get("source_id", "") or ""),
+        "state": str(source.get("state", "") or ""),
+        "rank": _optional_int(source.get("rank")),
+        "identity_rank": _optional_int(source.get("identity_rank")),
+        "snippet_rank": _optional_int(source.get("snippet_rank")),
+        "in_answer_cutoff": bool(source.get("in_answer_cutoff")),
+        "source_hit_mode": str(source.get("source_hit_mode", "") or ""),
+    }
+
+
+def _same_pool_source_keys(evaluation: dict[str, Any]) -> set[str]:
+    candidates, _source_ranks, _surface = replay_candidate_surface(evaluation)
+    return {
+        _candidate_source_key(candidate)
+        for candidate in candidates
+        if _candidate_source_key(candidate)
+    }
+
+
+def _same_pool_overlap(
+    prior_evaluation: dict[str, Any] | None,
+    current_evaluation: dict[str, Any],
+) -> dict[str, Any]:
+    if not prior_evaluation:
+        return {
+            "available": False,
+            "reason": "prior_evaluation_missing",
+        }
+    prior_keys = _same_pool_source_keys(prior_evaluation)
+    current_keys = _same_pool_source_keys(current_evaluation)
+    union = prior_keys | current_keys
+    return {
+        "available": True,
+        "prior_unique_source_keys": len(prior_keys),
+        "current_unique_source_keys": len(current_keys),
+        "intersection": len(prior_keys & current_keys),
+        "jaccard": round(len(prior_keys & current_keys) / len(union), 4) if union else None,
+        "prior_only_count": len(prior_keys - current_keys),
+        "current_only_count": len(current_keys - prior_keys),
+    }
+
+
+def _replace_rank_once(
+    ordered_ranks: list[int],
+    removed_rank: int,
+    added_rank: int,
+) -> list[int]:
+    replaced: list[int] = []
+    seen: set[int] = set()
+    removed = False
+    for rank in ordered_ranks:
+        next_rank = (
+            int(added_rank)
+            if int(rank) == int(removed_rank) and not removed
+            else int(rank)
+        )
+        if int(rank) == int(removed_rank):
+            removed = True
+        if next_rank in seen:
+            continue
+        seen.add(next_rank)
+        replaced.append(next_rank)
+    if int(added_rank) not in seen:
+        replaced.append(int(added_rank))
+    return replaced
+
+
+def _same_pool_displacement_role(
+    displaced_key: str,
+    expected_source_keys: set[str],
+) -> str:
+    if displaced_key in expected_source_keys:
+        return "target_expected_source"
+    if displaced_key:
+        return "non_required_candidate"
+    return "unknown_candidate"
+
+
+def _build_same_pool_variants_for_source(
+    *,
+    candidates: list[dict[str, Any]],
+    source_ranks: list[dict[str, Any]],
+    current_ordered_ranks: list[int],
+    answer_window: int,
+    target_source: dict[str, Any],
+    expected_source_keys: set[str],
+) -> list[dict[str, Any]]:
+    target_rank = _optional_int(target_source.get("rank"))
+    if target_rank is None or target_rank <= answer_window:
+        return []
+    current_top = current_ordered_ranks[:answer_window]
+    if target_rank in current_top:
+        return []
+
+    current_metrics = evaluate_saved_rank_labels(
+        source_ranks,
+        current_ordered_ranks,
+        answer_window,
+    )
+    variants: list[dict[str, Any]] = []
+    for removed_rank in current_top:
+        if int(removed_rank) == int(target_rank):
+            continue
+        displaced_candidate = (
+            candidates[int(removed_rank) - 1]
+            if 1 <= int(removed_rank) <= len(candidates)
+            else {}
+        )
+        displaced_key = _candidate_source_key(displaced_candidate)
+        proposed = _replace_rank_once(current_ordered_ranks, int(removed_rank), int(target_rank))
+        proposed_metrics = evaluate_saved_rank_labels(source_ranks, proposed, answer_window)
+        delta_hits = int(proposed_metrics.get("source_hits", 0) or 0) - int(
+            current_metrics.get("source_hits", 0) or 0
+        )
+        displacement_role = _same_pool_displacement_role(
+            displaced_key,
+            expected_source_keys,
+        )
+        if delta_hits > 0 and displacement_role != "target_expected_source":
+            verdict = "source_hit_gain_without_expected_displacement"
+        elif delta_hits > 0:
+            verdict = "source_hit_gain_but_expected_displacement"
+        else:
+            verdict = "no_source_hit_gain"
+        variants.append(
+            {
+                "variant_id": (
+                    f"restore_{target_source.get('source_key')}_replace_rank_{removed_rank}"
+                ),
+                "target_source": _same_pool_source_record(target_source),
+                "inserted_rank": int(target_rank),
+                "removed_rank": int(removed_rank),
+                "displaced_candidate": _candidate_identity_payload(
+                    displaced_candidate,
+                    int(removed_rank),
+                ),
+                "displacement_role": displacement_role,
+                "source_hit_delta": delta_hits,
+                "current": current_metrics,
+                "variant": proposed_metrics,
+                "ordered_original_ranks_top10": proposed[:answer_window],
+                "verdict": verdict,
+                "diagnostic_only": True,
+            }
+        )
+    variants.sort(
+        key=lambda row: (
+            row["verdict"] != "source_hit_gain_without_expected_displacement",
+            row["verdict"] != "source_hit_gain_but_expected_displacement",
+            row["removed_rank"],
+        )
+    )
+    return variants
+
+
+def _build_same_pool_target_row(
+    evaluation: dict[str, Any],
+    prior_evaluation: dict[str, Any] | None,
+    answer_window: int,
+) -> dict[str, Any]:
+    candidates, source_ranks, replay_surface = replay_candidate_surface(evaluation)
+    expected_source_keys = {
+        str(source.get("source_key"))
+        for source in source_ranks
+        if source.get("source_key")
+    }
+    current_ordered_ranks = _ordered_original_ranks_from_evaluation(
+        evaluation,
+        answer_window,
+    )
+    current_top = current_ordered_ranks[:answer_window]
+    current_metrics = evaluate_saved_rank_labels(
+        source_ranks,
+        current_ordered_ranks,
+        answer_window,
+    )
+    target_sources = [
+        source
+        for source in source_ranks
+        if source.get("state") == "ranked_below_answer_cutoff"
+        and (_optional_int(source.get("rank")) or 0) > answer_window
+    ]
+    variants: list[dict[str, Any]] = []
+    for source in target_sources:
+        variants.extend(
+            _build_same_pool_variants_for_source(
+                candidates=candidates,
+                source_ranks=source_ranks,
+                current_ordered_ranks=current_ordered_ranks,
+                answer_window=answer_window,
+                target_source=source,
+                expected_source_keys=expected_source_keys,
+            )
+        )
+    gain_variants = [
+        variant
+        for variant in variants
+        if int(variant.get("source_hit_delta", 0) or 0) > 0
+    ]
+    clean_gain_variants = [
+        variant
+        for variant in gain_variants
+        if variant.get("displacement_role") != "target_expected_source"
+    ]
+    return {
+        "question_id": evaluation.get("question_id"),
+        "question_type": evaluation.get("question_type"),
+        "score": ((evaluation.get("cutoff_results") or {}).get("top_10") or {}).get("score"),
+        "judgment": ((evaluation.get("cutoff_results") or {}).get("top_10") or {}).get(
+            "judgment"
+        ),
+        "replay_surface": replay_surface,
+        "candidate_count": len(candidates),
+        "pool_overlap": _same_pool_overlap(prior_evaluation, evaluation),
+        "current_metrics": current_metrics,
+        "current_ordered_original_ranks_top10": current_top,
+        "current_top10_source_keys": [
+            _candidate_source_key(candidates[rank - 1])
+            for rank in current_top
+            if 1 <= int(rank) <= len(candidates)
+        ],
+        "target_sources": [_same_pool_source_record(source) for source in target_sources],
+        "variant_count": len(variants),
+        "source_hit_gain_variant_count": len(gain_variants),
+        "clean_source_hit_gain_variant_count": len(clean_gain_variants),
+        "best_variants": variants[: min(10, len(variants))],
+        "diagnostic_only": True,
+    }
+
+
+def _build_same_pool_control_row(evaluation: dict[str, Any], answer_window: int) -> dict[str, Any]:
+    candidates, source_ranks, replay_surface = replay_candidate_surface(evaluation)
+    current_ordered_ranks = _ordered_original_ranks_from_evaluation(
+        evaluation,
+        answer_window,
+    )
+    return {
+        "question_id": evaluation.get("question_id"),
+        "question_type": evaluation.get("question_type"),
+        "score": ((evaluation.get("cutoff_results") or {}).get("top_10") or {}).get("score"),
+        "judgment": ((evaluation.get("cutoff_results") or {}).get("top_10") or {}).get(
+            "judgment"
+        ),
+        "replay_surface": replay_surface,
+        "candidate_count": len(candidates),
+        "current_metrics": evaluate_saved_rank_labels(
+            source_ranks,
+            current_ordered_ranks,
+            answer_window,
+        ),
+        "source_cutoffs": (evaluation.get("source_diagnostics") or {}).get("cutoffs"),
+        "current_ordered_original_ranks_top10": current_ordered_ranks[:answer_window],
+        "diagnostic_only": True,
+    }
+
+
+def build_same_pool_artifact_replay_diagnostics(
+    current_data: dict[str, Any],
+    *,
+    prior_data: dict[str, Any] | None = None,
+    answer_window: int = 10,
+    target_question_ids: list[str] | None = None,
+    control_question_ids: list[str] | None = None,
+) -> dict[str, Any]:
+    """Build frozen-pool source-window variants from saved BEAM result artifacts."""
+    current_by_id = _result_evaluations_by_id(current_data)
+    prior_by_id = _result_evaluations_by_id(prior_data or {})
+    targets = list(target_question_ids or DEFAULT_SAME_POOL_TARGET_IDS)
+    controls = list(control_question_ids or DEFAULT_SAME_POOL_CONTROL_IDS)
+    target_rows = [
+        _build_same_pool_target_row(
+            current_by_id[question_id],
+            prior_by_id.get(question_id),
+            answer_window,
+        )
+        for question_id in targets
+        if question_id in current_by_id
+    ]
+    control_rows = [
+        _build_same_pool_control_row(current_by_id[question_id], answer_window)
+        for question_id in controls
+        if question_id in current_by_id
+    ]
+    missing_targets = [question_id for question_id in targets if question_id not in current_by_id]
+    missing_controls = [question_id for question_id in controls if question_id not in current_by_id]
+    clean_gain_rows = [
+        row
+        for row in target_rows
+        if int(row.get("clean_source_hit_gain_variant_count", 0) or 0) > 0
+    ]
+    return {
+        "enabled": True,
+        "diagnostic_only": True,
+        "publishability": "diagnostic_only_not_publishable",
+        "causal_status": "frozen_pool_source_window_variant_not_answerer_counterfactual",
+        "answer_window": answer_window,
+        "target_question_ids": targets,
+        "control_question_ids": controls,
+        "missing_target_question_ids": missing_targets,
+        "missing_control_question_ids": missing_controls,
+        "target_count": len(target_rows),
+        "control_count": len(control_rows),
+        "target_rows_with_clean_source_hit_gain": len(clean_gain_rows),
+        "variant_count": sum(int(row.get("variant_count", 0) or 0) for row in target_rows),
+        "source_hit_gain_variant_count": sum(
+            int(row.get("source_hit_gain_variant_count", 0) or 0)
+            for row in target_rows
+        ),
+        "clean_source_hit_gain_variant_count": sum(
+            int(row.get("clean_source_hit_gain_variant_count", 0) or 0)
+            for row in target_rows
+        ),
+        "targets": target_rows,
+        "controls": control_rows,
     }
 
 
@@ -1760,6 +2149,10 @@ def replay_file(
     use_source_set_assembly: bool = False,
     use_source_pressure_merge: bool = True,
     emit_output_chain_diagnostics: bool = False,
+    emit_same_pool_diagnostics: bool = False,
+    same_pool_prior_input: Path | None = None,
+    same_pool_target_ids: list[str] | None = None,
+    same_pool_control_ids: list[str] | None = None,
     source_pressure_primary_arbitration: str = "first_accepted",
 ) -> dict[str, Any]:
     data = json.loads(path.read_text())
@@ -1802,6 +2195,21 @@ def replay_file(
             result,
             evaluations,
             answer_window,
+        )
+    if emit_same_pool_diagnostics:
+        prior_data = (
+            json.loads(same_pool_prior_input.read_text())
+            if same_pool_prior_input is not None
+            else None
+        )
+        result["same_pool_artifact_replay_diagnostics"] = (
+            build_same_pool_artifact_replay_diagnostics(
+                data,
+                prior_data=prior_data,
+                answer_window=answer_window,
+                target_question_ids=same_pool_target_ids,
+                control_question_ids=same_pool_control_ids,
+            )
         )
     return result
 
@@ -1873,6 +2281,20 @@ def main() -> None:
     parser.add_argument("--require-predict-only", action="store_true")
     parser.add_argument("--fail-on-fallback", action="store_true")
     parser.add_argument("--emit-output-chain-diagnostics", action="store_true")
+    parser.add_argument("--emit-same-pool-diagnostics", action="store_true")
+    parser.add_argument("--same-pool-prior-input", default=None, type=Path)
+    parser.add_argument(
+        "--same-pool-target-id",
+        action="append",
+        default=None,
+        help="Question id to include as a same-pool diagnostic target. Repeatable.",
+    )
+    parser.add_argument(
+        "--same-pool-control-id",
+        action="append",
+        default=None,
+        help="Question id to include as a same-pool diagnostic control. Repeatable.",
+    )
     args = parser.parse_args()
     result = replay_file(
         args.input,
@@ -1880,6 +2302,10 @@ def main() -> None:
         use_source_set_assembly=args.source_set_assembly,
         use_source_pressure_merge=not args.disable_beam_source_pressure_merge,
         emit_output_chain_diagnostics=args.emit_output_chain_diagnostics,
+        emit_same_pool_diagnostics=args.emit_same_pool_diagnostics,
+        same_pool_prior_input=args.same_pool_prior_input,
+        same_pool_target_ids=args.same_pool_target_id,
+        same_pool_control_ids=args.same_pool_control_id,
         source_pressure_primary_arbitration=args.source_pressure_primary_arbitration,
     )
     result["acceptance"] = evaluate_replay_acceptance(
