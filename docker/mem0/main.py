@@ -178,6 +178,7 @@ class AddRequest(BaseModel):
     run_id: str | None = None
     metadata: dict[str, Any] | None = None
     observation_date: str | None = None
+    timestamp: int | None = None
     custom_instructions: str | None = None
 
 
@@ -213,10 +214,24 @@ def add_memories(req: AddRequest):
         params["run_id"] = req.run_id
     if req.metadata:
         params["metadata"] = req.metadata
-    # observation_date and custom_instructions: pass through only if
-    # the installed mem0ai version supports them
     if req.custom_instructions:
         params["prompt"] = req.custom_instructions
+
+    # Resolve timestamp: explicit unix epoch takes priority, fall back to
+    # observation_date (ISO date string → epoch).
+    timestamp = req.timestamp
+    if timestamp is None and req.observation_date:
+        try:
+            from datetime import datetime as _dt, timezone as _tz
+
+            d = _dt.strptime(req.observation_date, "%Y-%m-%d").replace(tzinfo=_tz.utc)
+            timestamp = int(d.timestamp())
+        except ValueError:
+            pass
+
+    if timestamp is not None:
+        params["metadata"] = params.get("metadata") or {}
+        params["metadata"]["created_at"] = timestamp
 
     try:
         result = mem.add(req.messages, **params)

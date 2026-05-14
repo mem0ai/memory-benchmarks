@@ -439,6 +439,73 @@ class Mem0Client:
                 results.append(entry)
         return results
 
+    # =========================================================================
+    # User profile
+    # =========================================================================
+
+    async def get_user_profile(self, user_id: str) -> dict | None:
+        """Fetch all memories for a user and return them as a profile dict.
+
+        For cloud mode, calls the ``/v1/entities/`` endpoint.
+        For OSS mode, fetches all memories via ``GET /memories`` and aggregates
+        them into a simple profile structure.
+
+        Returns:
+            Dict with profile fields, or None on failure.
+        """
+        if self.mode == "cloud":
+            return await self._get_user_profile_cloud(user_id)
+        return await self._get_user_profile_oss(user_id)
+
+    async def _get_user_profile_oss(self, user_id: str) -> dict | None:
+        """Build a lightweight profile from the user's stored memories."""
+        session = await self._get_session()
+        try:
+            async with self.limiter:
+                async with session.get(
+                    f"{self.host}/memories",
+                    params={"user_id": user_id},
+                ) as resp:
+                    resp.raise_for_status()
+                    data = await resp.json()
+
+            memories = data.get("results", data) if isinstance(data, dict) else data
+            if not isinstance(memories, list) or not memories:
+                return None
+
+            return {
+                "user_id": user_id,
+                "memory_count": len(memories),
+                "memories": [
+                    m.get("memory", m.get("data", ""))
+                    for m in memories
+                    if isinstance(m, dict)
+                ],
+            }
+        except Exception as exc:
+            logger.warning("Failed to get user profile for %s: %s", user_id, exc)
+            return None
+
+    async def _get_user_profile_cloud(self, user_id: str) -> dict | None:
+        """Fetch user entity profile from Mem0 cloud API."""
+        session = await self._get_session()
+        try:
+            async with self.limiter:
+                async with session.get(
+                    f"{self.host}/v1/entities/user/{user_id}/",
+                ) as resp:
+                    if resp.status == 404:
+                        return None
+                    resp.raise_for_status()
+                    data = await resp.json()
+
+            if isinstance(data, dict):
+                return data
+            return None
+        except Exception as exc:
+            logger.warning("Failed to get user profile for %s: %s", user_id, exc)
+            return None
+
 
 # ---------------------------------------------------------------------------
 # Helper
