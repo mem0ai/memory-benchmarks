@@ -44,6 +44,7 @@ from tqdm import tqdm
 
 from benchmarks.common.llm_client import LLMClient
 from benchmarks.common.mem0_client import Mem0Client, format_search_results
+from benchmarks.common.memory_factory import create_memory_client, get_format_search_results
 from benchmarks.common.metrics import compute_overall_metrics
 from benchmarks.common.schema import (
     CutoffResult,
@@ -417,7 +418,7 @@ async def process_question(
     search_results = await mem0.search(question, user_id, top_k=top_k, score_debug=score_debug)
     search_latency = (time.monotonic() - start) * 1000
 
-    formatted, query_debug = format_search_results(search_results)
+    formatted, query_debug = _format_results(search_results)
 
     result: dict[str, Any] = {
         "question_id": question_id,
@@ -715,6 +716,8 @@ def parse_args() -> argparse.Namespace:
                         help="Mem0 server URL (default: http://localhost:8888 for oss, https://api.mem0.ai for cloud)")
     parser.add_argument("--mem0-api-key", default=None,
                         help="Mem0 API key (cloud mode only)")
+    parser.add_argument("--memory-provider", default="mem0", choices=["mem0", "npx_memory"],
+                        help="Memory provider: 'mem0' (default) or 'npx_memory' (MCP memory via mcporter)")
     return parser.parse_args()
 
 
@@ -735,7 +738,10 @@ async def async_main() -> None:
     output_dir = os.path.join(args.output_dir, f"predicted_{args.project_name}")
     os.makedirs(output_dir, exist_ok=True)
 
+    memory_provider = os.getenv("MEMORY_PROVIDER", args.memory_provider)
+
     print(f"LOCOMO Benchmark | project={args.project_name} run_id={run_id}")
+    print(f"  Memory provider: {memory_provider}")
     print(f"  Answerer: {args.answerer_model} ({args.provider})")
     print(f"  Judge: {args.judge_model} ({args.judge_provider or args.provider})")
     print(f"  Conversations: {args.conversations}")
@@ -827,14 +833,15 @@ async def async_main() -> None:
         print(f"\nTotal questions evaluated: {len(all_evaluations)}")
         return
 
-    # Init Mem0 (not used for --evaluate-only)
-    backend = os.getenv("MEM0_BACKEND", args.backend)
-    mem0 = Mem0Client(
-        mode=backend,
+    # Init memory provider (not used for --evaluate-only)
+    mem0 = create_memory_client(
+        provider=memory_provider,
+        mode=args.backend,
         host=args.mem0_host,
-        api_key=args.mem0_api_key if backend == "cloud" else None,
+        api_key=args.mem0_api_key if args.backend == "cloud" else None,
         rpm=args.rpm,
     )
+    _format_results = get_format_search_results(memory_provider)
     shutdown = GracefulShutdown()
     checkpoint = Checkpoint(output_dir)
 
