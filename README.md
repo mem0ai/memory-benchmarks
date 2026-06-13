@@ -277,7 +277,8 @@ memory-benchmarks/
 │   ├── components/          UI components
 │   └── lib/                 Database, adapters, executor
 ├── results/                 Benchmark output (gitignored)
-└── datasets/                Auto-downloaded datasets (gitignored)
+├── datasets/                Auto-downloaded datasets (gitignored)
+└── legacy/                  Frozen arXiv-paper LOCOMO eval + competitor baselines (unmaintained)
 ```
 
 ## License
