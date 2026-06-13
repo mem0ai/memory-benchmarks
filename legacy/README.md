@@ -1,16 +1,11 @@
-> [!WARNING]
-> **Legacy / frozen snapshot — not maintained.**
+> [!CAUTION]
+> **This evaluation snapshot has been archived.**
 >
-> This is the original LOCOMO evaluation code from the Mem0 arXiv paper
-> ([arXiv:2504.19413](https://arxiv.org/abs/2504.19413)), moved here from the
-> `evaluation/` directory of [`mem0ai/mem0`](https://github.com/mem0ai/mem0). It is
-> **superseded by the actively maintained suite in [`../benchmarks/`](../benchmarks/)**
-> (LOCOMO + LongMemEval + BEAM — see the [repo README](../README.md)).
+> This is the original LOCOMO evaluation code from the Mem0 arXiv paper ([arXiv:2504.19413](https://arxiv.org/abs/2504.19413)), moved here from the `evaluation/` directory of [`mem0ai/mem0`](https://github.com/mem0ai/mem0). It is no longer actively maintained.
 >
-> It is preserved largely unmodified for reference and reproducibility, and because it
-> still contains **competitor baselines the current suite does not yet have**: Zep,
-> LangMem, OpenAI memory, RAG, and full-context. It is **not wired into the new runner**
-> and is not guaranteed to run against current dependencies.
+> It is preserved largely unmodified for reference and reproducibility, and because it still contains **competitor baselines the current suite does not yet have**: Zep, LangMem, OpenAI memory, RAG, and full-context. It is **not wired into the new runner** and is not guaranteed to run against current dependencies.
+>
+> **Looking for the actively maintained benchmarks?** Check out the suite in [`../benchmarks/`](../benchmarks/) (LOCOMO + LongMemEval + BEAM — see the [repo README](../README.md)) for the latest.
 >
 > Licensed under the repository's [Apache-2.0 license](../LICENSE).
 
