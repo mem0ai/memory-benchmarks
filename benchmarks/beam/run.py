@@ -88,6 +88,19 @@ VALID_CHAT_SIZES = ["100K", "500K", "1M", "10M"]
 DEFAULT_DATASET_DIR = "datasets/beam"
 CHUNK_SIZE = 2  # turns per ingestion chunk
 
+# Reasoning models bill reasoning tokens against max_completion_tokens. LLMClient.generate
+# defaults to 4096, and these call sites used to inherit it: on long-answer questions gpt-5's
+# reasoning consumed the entire budget, message.content came back None, and after retries the
+# client returned "" — which the judge then scored 0.0, indistinguishable from a wrong answer.
+# Measured 2026-08-06: this silently zeroed 5-15% of questions in EVERY run to date, clustered
+# in summarization / multi_session_reasoning / event_ordering (the long-answer categories whose
+# scores we had been reading as structural ceilings).
+#
+# Raising a ceiling that was not binding cannot change a completed generation, so this is a
+# measurement-instrument fix, not an intervention on the system under test.
+ANSWER_MAX_TOKENS = 16384
+JUDGE_MAX_TOKENS = 8192   # judge emits small JSON, but its reasoning is billed the same way
+
 
 # ===============================================================================
 # DATASET
@@ -567,6 +580,7 @@ async def judge_single_nugget(
     raw = await judge_llm.generate_structured(
         system=BEAM_JUDGE_SYSTEM_PROMPT,
         user=prompt,
+        max_tokens=JUDGE_MAX_TOKENS,
     )
     if isinstance(raw, dict):
         try:
@@ -611,6 +625,7 @@ async def compute_event_ordering_score(
     extract_raw = await judge_llm.generate_structured(
         system="Extract events as a JSON array of strings.",
         user=extract_prompt,
+        max_tokens=JUDGE_MAX_TOKENS,
     )
 
     extracted_events: list[str] = []
@@ -633,6 +648,7 @@ async def compute_event_ordering_score(
         align_raw = await judge_llm.generate_structured(
             system="Align the event to a reference event index. Return JSON.",
             user=align_prompt,
+            max_tokens=JUDGE_MAX_TOKENS,
         )
         idx = -1
         if isinstance(align_raw, dict):
@@ -736,9 +752,25 @@ async def process_question(
 
         # Generate answer
         gen_prompt = get_beam_answer_generation_prompt(question_text, sliced, top_k=c)
-        generated_answer = await answerer.generate(system="", user=gen_prompt)
+        generated_answer = await answerer.generate(
+            system="", user=gen_prompt, max_tokens=ANSWER_MAX_TOKENS
+        )
         if "ANSWER:" in generated_answer:
             generated_answer = generated_answer.rsplit("ANSWER:", 1)[-1].strip()
+
+        # An empty answer means the answerer produced nothing (token exhaustion, timeout,
+        # or retries exhausted) — NOT that the model answered incorrectly. It still scores
+        # 0.0 so the metric stays comparable, but it must be countable rather than silent:
+        # for months this failure mode was indistinguishable from a wrong answer and was
+        # being read as a structural ceiling on the long-answer categories.
+        answer_empty = not generated_answer.strip()
+        if answer_empty:
+            logger.warning(
+                "EMPTY ANSWER (scored 0.0, not a wrong answer): qid=%s cutoff=%s memories=%d",
+                question_id,
+                label,
+                len(sliced),
+            )
 
         if not rubric:
             cutoff_results[label] = {
@@ -774,6 +806,7 @@ async def process_question(
             "generated_answer": generated_answer,
             "memories_evaluated": len(sliced),
             "nugget_scores": nugget_scores,
+            "answer_empty": answer_empty,
         }
 
         # Event ordering: additionally compute Kendall tau-b
