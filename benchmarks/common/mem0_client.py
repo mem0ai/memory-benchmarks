@@ -73,6 +73,23 @@ class Mem0Client:
 
         self.host = (host or os.getenv("MEM0_HOST", default_host)).rstrip("/")
         self.api_key = api_key or os.getenv("MEM0_API_KEY", "")
+        # Cloud API version for add/search. Probed 2026-08-07 against api.mem0.ai:
+        #   POST /v3/memories/         -> 400 "Filters are required and cannot be empty"
+        #                                 (v3 POST is a RETRIEVAL endpoint, not create)
+        #   POST /v1/memories/         -> 200 {"status":"PENDING","event_id":...}  <- correct
+        #   POST /v3/memories/search/  -> 400 filters required
+        #   POST /v1/memories/search/  -> 200 [...]
+        # The surrounding code already expects v1 semantics (it reads event_id from the
+        # add response), so the v3 URLs were the mismatch. Override with MEM0_CLOUD_API_VERSION.
+        # ADD and SEARCH live on DIFFERENT cloud API versions. Probed 2026-08-07:
+        #   POST /v1/memories/         -> 200 [{"status":"PENDING","event_id":...}]  <- add
+        #   POST /v3/memories/         -> 400 "Filters are required" (v3 POST is RETRIEVAL)
+        #   POST /v3/memories/search/  -> 200 {"results":[...]} with the {"filters":...}
+        #                                 payload this client already builds  <- search
+        #   POST /v1/memories/search/  -> 400: v1 wants user_id, not filters
+        # So only ADD was mis-versioned; SEARCH at v3 was always correct.
+        self.cloud_add_version = os.getenv("MEM0_CLOUD_ADD_VERSION", "v1").strip("/")
+        self.cloud_search_version = os.getenv("MEM0_CLOUD_SEARCH_VERSION", "v3").strip("/")
         self.organization_id = organization_id or os.getenv("MEM0_ORGANIZATION_ID", "")
         self.project_id = project_id or os.getenv("MEM0_PROJECT_ID", "")
         self.max_retries = max_retries
@@ -205,13 +222,18 @@ class Mem0Client:
         for attempt in range(self.max_retries):
             try:
                 async with self.limiter:
-                    async with session.post(f"{self.host}/v3/memories/", json=payload) as resp:
+                    async with session.post(f"{self.host}/{self.cloud_add_version}/memories/", json=payload) as resp:
                         resp.raise_for_status()
                         resp_data = await resp.json()
 
-                event_id = resp_data.get("event_id")
+                # v1 wraps the ack in a list: [{"status":"PENDING","event_id":...}].
+                # v3 returned a bare object. Accept either rather than assuming a shape.
+                if isinstance(resp_data, list):
+                    resp_data = resp_data[0] if resp_data else {}
+
+                event_id = resp_data.get("event_id") if isinstance(resp_data, dict) else None
                 if not event_id:
-                    logger.warning("V3 add returned no event_id: %s", resp_data)
+                    logger.warning("Cloud add returned no event_id: %s", resp_data)
                     if attempt < self.max_retries - 1:
                         await asyncio.sleep(self.retry_delay * (attempt + 1))
                         continue
@@ -327,7 +349,7 @@ class Mem0Client:
         for attempt in range(self.max_retries):
             try:
                 async with self.limiter:
-                    async with session.post(f"{self.host}/v3/memories/search/", json=payload) as resp:
+                    async with session.post(f"{self.host}/{self.cloud_search_version}/memories/search/", json=payload) as resp:
                         resp.raise_for_status()
                         resp_data = await resp.json()
 
