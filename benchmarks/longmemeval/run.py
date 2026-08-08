@@ -91,6 +91,16 @@ DATASET_URL = (
     "https://huggingface.co/datasets/xiaowu0162/longmemeval-cleaned/"
     "resolve/main/longmemeval_s_cleaned.json"
 )
+# Answer/judge token budgets.
+#
+# LLMClient.generate defaults to max_tokens=4096, and --answerer-model / --judge-model both
+# default to gpt-5. Reasoning models bill their reasoning against max_completion_tokens, so a
+# long answer exhausts the budget on reasoning alone and returns an EMPTY string — which scores
+# 0.0 and is indistinguishable from a wrong answer. Same defect as #23, which fixed the BEAM
+# runner; these are the LongMemEval call sites.
+ANSWER_MAX_TOKENS = 16384
+JUDGE_MAX_TOKENS = 8192   # the judge emits small JSON, but its reasoning is billed the same way
+
 DEFAULT_DATASET_DIR = "datasets/longmemeval"
 DEFAULT_DATASET_FILE = "longmemeval_s_cleaned.json"
 CHUNK_SIZE = 2  # messages per ingestion chunk (user+assistant pair)
@@ -590,7 +600,9 @@ async def process_question_answerer(
             question_date=question_date_human,
             user_profile=user_profile,
         )
-        generated_answer = await answerer.generate(system="", user=gen_prompt)
+        generated_answer = await answerer.generate(
+            system="", user=gen_prompt, max_tokens=ANSWER_MAX_TOKENS
+        )
 
         # Strip chain-of-thought tags
         generated_answer = re.sub(
@@ -698,6 +710,7 @@ async def process_question_retrieval(
             user_profile=user_profile,
         )
         raw = await judge_llm.generate_structured(
+            max_tokens=JUDGE_MAX_TOKENS,
             system=RETRIEVAL_JUDGE_SYSTEM,
             user=prompt,
         )
@@ -756,7 +769,9 @@ async def apply_longmemeval_answerer_judge_to_saved_result(
             question_date=question_date_human,
             user_profile=user_profile,
         )
-        generated_answer = await answerer.generate(system="", user=gen_prompt)
+        generated_answer = await answerer.generate(
+            system="", user=gen_prompt, max_tokens=ANSWER_MAX_TOKENS
+        )
         generated_answer = re.sub(
             r"[<\[]mem_thinking[>\]].*?[<\[]/mem_thinking[>\]]",
             "",
@@ -814,6 +829,7 @@ async def apply_longmemeval_retrieval_judge_to_saved_result(
             user_profile=user_profile,
         )
         raw = await judge_llm.generate_structured(
+            max_tokens=JUDGE_MAX_TOKENS,
             system=RETRIEVAL_JUDGE_SYSTEM,
             user=prompt,
         )
