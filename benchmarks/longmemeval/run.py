@@ -1033,8 +1033,8 @@ def parse_args() -> argparse.Namespace:
         help="Requests per minute for LLM",
     )
     parser.add_argument(
-        "--backend", default="oss", choices=["oss", "cloud"],
-        help="Mem0 backend: 'oss' for self-hosted server (default), 'cloud' for api.mem0.ai",
+        "--backend", default=None, choices=["oss", "cloud"],
+        help="Mem0 backend: 'oss' for self-hosted server (default), 'cloud' for api.mem0.ai. Overrides MEM0_BACKEND when given.",
     )
     parser.add_argument(
         "--mem0-host", default=None,
@@ -1230,7 +1230,14 @@ async def async_main() -> None:
         print(f"\nTotal questions evaluated: {len(all_evaluations)}")
         return
 
-    backend = os.getenv("MEM0_BACKEND", args.backend)
+    # Precedence: explicit CLI flag > MEM0_BACKEND env > default.
+    #
+    # This used to read `os.getenv("MEM0_BACKEND", args.backend)`. Because --backend carried
+    # default="oss", args.backend was ALWAYS truthy, so the getenv default was unreachable and
+    # the environment won unconditionally — `--backend cloud` silently ran whatever MEM0_BACKEND
+    # said. load_dotenv(override=True) pushes .env into the environment, so a stale line in a
+    # committed .env beat an explicit flag on the command line, with no warning either way.
+    backend = args.backend or os.getenv("MEM0_BACKEND") or "oss"
     mem0 = Mem0Client(
         mode=backend,
         host=args.mem0_host,
