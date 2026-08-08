@@ -500,18 +500,27 @@ async def ingest_conversation(
                     chunk_idx,
                 )
 
-            chunks_already_done.add(chunk_key)
-            checkpoint.save_progress(
-                key,
-                {
-                    "chat_size": chat_size,
-                    "conversation_idx": conv_idx,
-                    "user_id": user_id,
-                    "run_id": run_id,
-                    "chunk_size": CHUNK_SIZE,
-                    "completed_chunks": list(chunks_already_done),
-                },
-            )
+            # Only checkpoint a chunk that actually succeeded.
+            #
+            # This ran unconditionally, so a chunk whose ingestion FAILED was still recorded as
+            # completed and --resume skipped it permanently. The failure was counted in
+            # total_failed and logged, but the gap in the corpus was already unrecoverable: the
+            # only record of which chunks are missing is the checkpoint that just claimed them.
+            # Leaving a failed chunk uncheckpointed lets a resume retry it, which is the point of
+            # tracking the failure at all.
+            if response is not None:
+                chunks_already_done.add(chunk_key)
+                checkpoint.save_progress(
+                    key,
+                    {
+                        "chat_size": chat_size,
+                        "conversation_idx": conv_idx,
+                        "user_id": user_id,
+                        "run_id": run_id,
+                        "chunk_size": CHUNK_SIZE,
+                        "completed_chunks": list(chunks_already_done),
+                    },
+                )
             pbar.update(1)
 
     pbar.close()
