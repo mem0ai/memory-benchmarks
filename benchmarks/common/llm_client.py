@@ -30,12 +30,13 @@ T = TypeVar("T")
 class LLMClient:
     """Async LLM client with retry logic and rate limiting.
 
-    Supports OpenAI, Anthropic, and Azure OpenAI providers. For OpenAI-compatible
-    APIs (e.g., vLLM, Parasail), set provider="openai" with a custom base_url.
+    Supports OpenAI, Anthropic, Azure OpenAI, and Chinese domestic providers
+    (Qwen, Zhipu, Moonshot, DeepSeek). For OpenAI-compatible APIs (e.g., vLLM, Parasail),
+    set provider="openai" with a custom base_url.
 
     Args:
-        model: Model identifier (e.g., "gpt-4o", "claude-sonnet-4-20250514").
-        provider: One of "openai", "anthropic", "azure".
+        model: Model identifier (e.g., "gpt-4o", "qwen-plus", "glm-4-plus").
+        provider: One of "openai", "anthropic", "azure", "qwen", "zhipu", "moonshot", "deepseek".
         api_key: API key. Falls back to provider-specific env vars.
         base_url: Custom base URL (OpenAI-compatible providers).
         max_retries: Maximum retry attempts per call.
@@ -65,6 +66,32 @@ class LLMClient:
             self._init_anthropic(api_key)
         elif self.provider == "azure":
             self._init_azure(api_key, timeout, **kwargs)
+        elif self.provider == "qwen":
+            self._init_openai(
+                api_key or os.getenv("DASHSCOPE_API_KEY") or os.getenv("QWEN_API_KEY"),
+                base_url or "https://dashscope.aliyuncs.com/compatible-mode/v1",
+                timeout, **kwargs,
+            )
+        elif self.provider == "zhipu":
+            self._init_openai(
+                api_key or os.getenv("ZHIPU_API_KEY"),
+                base_url or "https://open.bigmodel.cn/api/paas/v4",
+                timeout, **kwargs,
+            )
+        elif self.provider == "moonshot":
+            self._init_openai(
+                api_key or os.getenv("MOONSHOT_API_KEY"),
+                base_url or "https://api.moonshot.cn/v1",
+                timeout,
+                default_headers={"Kimi-Api-Version": "2025-07-18"},
+                **kwargs,
+            )
+        elif self.provider == "deepseek":
+            self._init_openai(
+                api_key or os.getenv("DEEPSEEK_API_KEY"),
+                base_url or "https://api.deepseek.com/v1",
+                timeout, **kwargs,
+            )
         else:
             self._init_openai(api_key, base_url, timeout, **kwargs)
 
@@ -76,10 +103,16 @@ class LLMClient:
         return {"max_tokens": max_tokens}
 
     def _openai_chat_temperature_kwargs(self, temperature: float) -> dict[str, Any]:
-        """gpt-5 / o-series only accept the default temperature (1); omit the param for those models."""
+        """Model-specific temperature handling.
+
+        - gpt-5 / o-series: only accept default temperature (1); omit the param.
+        - kimi-k3 (reasoning model): only accepts temperature=1.0 and top_p=0.95.
+        """
         m = self.model.lower()
         if m.startswith(("gpt-5", "o1", "o3", "o4")):
             return {}
+        if m.startswith("kimi"):
+            return {"temperature": 1.0, "top_p": 0.95}
         return {"temperature": temperature}
 
     def _parse_yes_no_judgment(self, raw: str) -> bool:
@@ -103,7 +136,7 @@ class LLMClient:
             return token_matches[-1] == "yes"
 
         return text.lower().startswith("yes")
-    def _init_openai(self, api_key: str | None, base_url: str | None, timeout: float, **kwargs: Any) -> None:
+    def _init_openai(self, api_key: str | None, base_url: str | None, timeout: float, default_headers: dict[str, str] | None = None, **kwargs: Any) -> None:
         import openai
         client_kwargs: dict[str, Any] = {
             "timeout": openai.Timeout(timeout, connect=10.0),
@@ -112,6 +145,8 @@ class LLMClient:
             client_kwargs["api_key"] = api_key
         if base_url:
             client_kwargs["base_url"] = base_url
+        if default_headers:
+            client_kwargs["default_headers"] = default_headers
         self._client = openai.AsyncOpenAI(**client_kwargs)
 
     def _init_azure(self, api_key: str | None, timeout: float, **kwargs: Any) -> None:
