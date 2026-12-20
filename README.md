@@ -76,6 +76,8 @@ python -m benchmarks.beam.run --project-name my-first-test --chat-sizes 100K --c
 
 By default, the OSS server uses OpenAI for fact extraction (`gpt-4o-mini`) and embeddings (`text-embedding-3-small`). See [Custom Models](#custom-models) for using Azure, Ollama, or other providers.
 
+Both Cloud and OSS runs use the LongMemEval cleaned small split (`longmemeval_s_cleaned.json`) by default. The runner downloads it if it is not cached. To use a different local LongMemEval JSON file, pass `--dataset-path PATH`.
+
 ### View results in the UI
 
 ```bash
