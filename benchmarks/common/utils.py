@@ -301,6 +301,16 @@ def cutoff_label(cutoff: int | None) -> str:
     return "all" if cutoff is None else f"top_{cutoff}"
 
 
+def missing_cutoffs(cutoffs: list[int], saved: dict) -> list[int]:
+    """Return unscored retrieval depths in request order, keeping real zero scores."""
+    pending = []
+    for cutoff in dict.fromkeys(cutoffs):
+        result = saved.get(cutoff_label(cutoff))
+        if not isinstance(result, dict) or result.get("score") is None:
+            pending.append(cutoff)
+    return pending
+
+
 def parse_cutoffs(cutoffs_str: str) -> list[int]:
     """Parse comma-separated cutoff string to list of ints.
 
