@@ -61,6 +61,7 @@ from benchmarks.common.utils import (
     IngestionCheckpoint,
     cutoff_label,
     download_file,
+    missing_cutoffs,
     parse_cutoffs,
     save_result_json,
     setup_logging,
@@ -781,12 +782,15 @@ async def async_main() -> None:
         async def judge_one(qid: str, conv_idx: int, qi: int, qa: dict) -> None:
             path = os.path.join(output_dir, f"{qid}.json")
             data = json.loads(Path(path).read_text())
-            if data.get("cutoff_results") and not args.rejudge:
+            saved = {} if args.rejudge else data.get("cutoff_results") or {}
+            pending = missing_cutoffs(cutoffs, saved)
+            if not pending:
                 return
             async with sem:
                 await apply_locomo_judge_to_saved_result(
-                    data, qa, conv_idx, answerer, judge_llm, cutoffs, evidence_lookup,
+                    data, qa, conv_idx, answerer, judge_llm, pending, evidence_lookup,
                 )
+                data["cutoff_results"] = {**saved, **data["cutoff_results"]}
                 save_result_json(path, data)
 
         await asyncio.gather(*[

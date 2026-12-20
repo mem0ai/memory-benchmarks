@@ -118,6 +118,12 @@ All benchmarks accept these common flags:
 --mem0-host URL            Mem0 server URL (default: http://localhost:8888)
 ```
 
+For LoCoMo and LongMemEval, `--evaluate-only` reuses scores per question and cutoff.
+For example, if you have already scored the top 10, `--top-k-cutoffs 10,50` only
+judges the top 50 using the saved search results. Make sure the original search
+retrieved enough memories. Use `--rejudge` to replace saved scores when changing
+models, prompts or evaluation mode.
+
 ### Custom Models
 
 By default, the Mem0 server uses OpenAI for fact extraction (`gpt-4o-mini`) and embeddings (`text-embedding-3-small`). You can change this by mounting a custom config file.

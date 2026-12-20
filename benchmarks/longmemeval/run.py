@@ -70,6 +70,7 @@ from benchmarks.common.utils import (
     IngestionCheckpoint,
     cutoff_label,
     download_file,
+    missing_cutoffs,
     parse_cutoffs,
     save_result_json,
     setup_logging,
@@ -1167,7 +1168,9 @@ async def async_main() -> None:
             qid = question["question_id"]
             path = os.path.join(output_dir, f"{qid}.json")
             data = json.loads(Path(path).read_text())
-            if data.get("cutoff_results") and not args.rejudge:
+            saved = {} if args.rejudge else data.get("cutoff_results") or {}
+            pending = missing_cutoffs(cutoffs, saved)
+            if not pending:
                 async with progress_lock:
                     update_progress_postfix(data)
                     progress["done"] += 1
@@ -1176,12 +1179,13 @@ async def async_main() -> None:
             async with sem:
                 if args.mode == "retrieval":
                     await apply_longmemeval_retrieval_judge_to_saved_result(
-                        data, judge_llm, cutoffs,
+                        data, judge_llm, pending,
                     )
                 else:
                     await apply_longmemeval_answerer_judge_to_saved_result(
-                        data, answerer, judge_llm, cutoffs,
+                        data, answerer, judge_llm, pending,
                     )
+                data["cutoff_results"] = {**saved, **data["cutoff_results"]}
                 save_result_json(path, data)
             async with progress_lock:
                 update_progress_postfix(data)
