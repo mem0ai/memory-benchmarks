@@ -156,6 +156,8 @@ See `configs/` for examples:
 
 Results using the Mem0 managed platform with the v3 memory pipeline.
 
+The LongMemEval and LoCoMo tables show the v3 runs with temporal reasoning. The per-question files in [`results/platform/`](results/platform/) cover the earlier April runs for those two benchmarks and the BEAM runs shown below.
+
 #### LongMemEval
 
 | Metric | Top 200 | Top 50 |
@@ -244,11 +246,11 @@ LongMemEval results using the self-hosted Mem0 OSS pipeline with different LLMs 
 | Extraction Model | Overall | SS-User | SS-Asst | SS-Pref | Knowledge Update | Temporal Reasoning | Multi-Session |
 |-----------------|---------|---------|---------|---------|------------------|-------------------|---------------|
 | **GPT-5** | **91.0%** | 95.7% | 92.9% | 93.3% | 91.0% | 94.7% | 83.5% |
-| **GPT-OSS-120B** | **89.8%** | 95.7% | 96.4% | 93.3% | 89.5% | 80.5% | 79.7% |
+| **GPT-OSS-120B** | **89.8%** | 95.7% | 96.4% | 93.3% | 96.2% | 89.5% | 79.7% |
 | **Llama 4 Maverick** | **88.6%** | 97.1% | 75.0% | 93.3% | 93.6% | 90.2% | 84.2% |
 | **Gemma 4 31B** | **88.6%** | 95.7% | 83.9% | 93.3% | 94.9% | 91.7% | 78.9% |
 
-Full per-question evaluation results are available in [`results/platform/`](results/platform/) and [`results/oss/`](results/oss/).
+Per-question results for these OSS runs are available in [`results/oss/`](results/oss/).
 
 ## A Note on Benchmark Scores
 
